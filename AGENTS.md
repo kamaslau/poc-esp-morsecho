@@ -28,11 +28,9 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 9. **Wi-Fi backoff.** SDK auto-reconnect was disabled so the sketch owns `WiFi.begin()`. The retry loop waits 2 s before its first attempt and doubles after each failed attempt up to 60 s. Backoff state is private to the loop and is torn down on success, so the next outage starts at 2 s rather than inheriting a long delay.
 
-10. **Publish state.** Published at `https://github.com/kamaslau/poc-esp-morsecho` on `main`. The GitHub connector token could not create repositories (403), so a user-supplied PAT with repo scope created the public repository; Git pushes use the already authorised SSH key, so no token is stored in the remote URL or repository files. Credentials remain only in gitignored `secrets.h`; the repository contains just `secrets.example.h`.
+10. **Command topic boundary.** The user confirmed that `system/command` remains the command topic; `device/state` stays publish-only. A blinking red SOS is distinct from the solid red hardware fault, which still outranks every pattern.
 
-11. **Command colours.** The user confirmed that `system/command` remains the command topic; `device/state` stays publish-only. `sos` now blinks red, `livez` green, and an unknown payload keeps the white HH reply. A blinking red SOS is distinct from the solid red hardware fault, which still outranks every pattern.
-
-12. **Inter-group gap.** Each queued pattern now ends with a 1 s dark gap (`MORSE_GROUP_GAP_MS`); the final element's off period is extended instead of adding another phase, so the pause is exactly 1 s from last blink to the next group. A received `livez` therefore shows blue R, 1 s dark, green R, 1 s dark. Latching a fault still resets the player immediately.
+11. **Inter-group gap.** Each queued pattern now ends with a 1 s dark gap (`MORSE_GROUP_GAP_MS`); the final element's off period is extended instead of adding another phase, so the pause is exactly 1 s from last blink to the next group. A received `livez` therefore shows blue R, 1 s dark, green R, 1 s dark. Latching a fault still resets the player immediately.
 
 ## Constraints to read before changing code
 

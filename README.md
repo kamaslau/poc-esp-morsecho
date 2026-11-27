@@ -1,4 +1,6 @@
-# poc-esp-morsecho [[License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0) [Repository size](https://img.shields.io/github/repo-size/kamaslau/poc-esp-morsecho?color=56BEB8)
+# poc-esp-morsecho
+
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0) [![Repository size](https://img.shields.io/github/repo-size/kamaslau/poc-esp-morsecho?color=56BEB8)](https://github.com/kamaslau/poc-esp-morsecho)
 
 An ESP32-S3 that announces itself over MQTT/TLS and answers commands by blinking Morse code on its onboard RGB LED. One dev board, one WS2812, no display. A proof of concept, not a product: it answers one question — can a headless device be reached and acknowledged through the broker the site already runs — before anyone designs a panel or ships an app.
 
@@ -21,7 +23,7 @@ Both run at QoS 1. `device/state` is retained, so a subscriber that arrives late
 | `system/command` | subscribe | no       | `sos`, `livez`, or anything else |
 | `device/state`   | publish   | yes      | `online`                         |
 
-
+### Payloads
 
 | Payload       | Morse         | Colour | Meaning                       |
 | ------------- | ------------- | ------ | ----------------------------- |
@@ -33,8 +35,7 @@ Payloads are single words, so a rule can compare them. Playback events and diagn
 
 ## LED signals
 
-The single onboard WS2812 carries both traffic and fault state. Faults are  
-latched solid colours and outrank every Morse pattern.
+The single onboard WS2812 carries both traffic and fault state. Faults are latched solid colours and outrank every Morse pattern.
 
 | State            | Colour / pattern            | Trigger                                                    |
 | ---------------- | --------------------------- | ---------------------------------------------------------- |
@@ -47,10 +48,7 @@ latched solid colours and outrank every Morse pattern.
 | Business fault   | solid yellow                | MQTT subscribe/publish returns packet id 0                 |
 | Hardware fault   | solid red                   | LittleFS mount, PSRAM or LED mutex init fails              |
 
-Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued  
-patterns so a stale flash cannot replay after the fault clears. All patterns  
-are non-blocking: MQTT callbacks enqueue from their own task and `loop()`  
-drives playback with `millis()`. Each pattern finishes with a 1 s dark gap before the next one starts.
+Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`. Each pattern finishes with a 1 s dark gap before the next one starts.
 
 ## Usage
 
@@ -123,4 +121,4 @@ AGPL-3.0 — see [LICENSE](./LICENSE).
 
 ---
 
-Built by [Kamas Lau](https://www.kamaslau.com/works?utm_source=github\&utm_medium=repo-readme\&utm_campaign=always-on\&utm_content=poc) — I do this for foreign companies operating in China, on their own infrastructure.
+Built by [Kamas Lau](https://www.kamaslau.com/works?utm_source=github&utm_medium=repo-readme&utm_campaign=always-on&utm_content=poc) — I do this for foreign companies operating in China, on their own infrastructure.
