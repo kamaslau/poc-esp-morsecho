@@ -18,6 +18,12 @@
 // Wi-Fi must be WPA3-Personal on the 2.4 GHz band.
 // MQTT is plain MQTT over TLS (port 8883), not WebSocket (8084).
 
+// Wi-Fi reconnect backoff. The retry loop waits WIFI_RETRY_BASE_MS before
+// its first attempt, then doubles the wait after each failed attempt up to
+// WIFI_RETRY_MAX_MS. The delay is reset when the link comes back.
+#define WIFI_RETRY_BASE_MS 2000
+#define WIFI_RETRY_MAX_MS 60000
+
 // Topics
 #define TOPIC_STATE "device/state"
 #define TOPIC_COMMAND "system/command"
@@ -29,8 +35,10 @@
 #define LED_BRIGHTNESS 160
 
 // Morse timing: dot = 1 unit, dash = 3 units, element gap = 1 unit,
-// letter gap = 3 units.
+// letter gap = 3 units. Every queued pattern ends with a dark gap so two
+// groups (e.g. blue R and the command reply) are easy to tell apart.
 #define MORSE_UNIT_MS 200
+#define MORSE_GROUP_GAP_MS 1000
 
 // On-device log rotation. Files are capped at LOG_FILE_MAX_BYTES; when the
 // number of files exceeds LOG_MAX_FILES the oldest is deleted (FIFO).

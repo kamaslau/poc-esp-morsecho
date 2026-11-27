@@ -8,7 +8,8 @@
 // Fault states are latched and rendered as a solid colour; they take priority
 // over every transient Morse pattern. Priority: hardware > business >
 // network. Traffic patterns are queued from MQTT callbacks and played by
-// update(), which must be called from loop().
+// update(), which must be called from loop(). Each pattern ends with a dark
+// gap so consecutive groups are separated.
 namespace StatusLed
 {
   enum Fault : uint8_t
@@ -24,6 +25,12 @@ namespace StatusLed
   static const char MORSE_R[]   = ".-.";         // "R": incoming message
   static const char MORSE_SOS[] = "...  ---  ..."; // "SOS": command
   static const char MORSE_HH[]  = "....  ....";    // "HH": unknown command
+
+  // Command-reply colours. A red SOS is a blinking pattern, distinct from the
+  // solid red hardware fault; FastLED maps CRGB values to the WS2812 byte order.
+  static const CRGB COLOUR_SOS     = CRGB(255, 0, 0); // red
+  static const CRGB COLOUR_LIVEZ   = CRGB(0, 255, 0); // green
+  static const CRGB COLOUR_UNKNOWN = CRGB::White;     // white
 
   // Initialise FastLED, create the mutex and run the boot self-test (white).
   // Returns false when the mutex could not be allocated.

@@ -16,6 +16,66 @@ static bool reconnectMqtt = false;
 static uint32_t lastReconnect = 0;
 static char clientId[32] = {0};
 
+// Backoff state belongs to the retry loop only. The Wi-Fi event callback
+// never reads or writes it, so there is no cross-task race around the delay.
+static bool wifiRetryActive = false;
+static uint16_t wifiRetryCount = 0;
+static uint32_t wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+static uint32_t wifiLastAttemptMs = 0;
+
+static void startWifiRetryLoop()
+{
+  if (wifiRetryActive)
+  {
+    return;
+  }
+  wifiRetryActive = true;
+  wifiRetryCount = 0;
+  wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+  wifiLastAttemptMs = millis();
+  DeviceLog::write("[wifi] retry loop started, first wait=%lu ms\n",
+                   static_cast<unsigned long>(wifiRetryDelayMs));
+}
+
+static void stopWifiRetryLoop()
+{
+  if (!wifiRetryActive)
+  {
+    return;
+  }
+  DeviceLog::write("[wifi] retry loop ended after %u attempt(s)\n",
+                   static_cast<unsigned>(wifiRetryCount));
+  wifiRetryActive = false;
+  wifiRetryCount = 0;
+  wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+}
+
+static void runWifiRetryLoop()
+{
+  if (!wifiRetryActive)
+  {
+    return;
+  }
+  if (WiFi.isConnected())
+  {
+    stopWifiRetryLoop();
+    return;
+  }
+  const uint32_t now = millis();
+  if (now - wifiLastAttemptMs < wifiRetryDelayMs)
+  {
+    return;
+  }
+  wifiLastAttemptMs = now;
+  ++wifiRetryCount;
+  DeviceLog::write("[wifi] reconnect attempt=%u wait=%lu ms\n",
+                   static_cast<unsigned>(wifiRetryCount),
+                   static_cast<unsigned long>(wifiRetryDelayMs));
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  const uint32_t doubled = wifiRetryDelayMs * 2;
+  wifiRetryDelayMs = doubled > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : doubled;
+}
+
 static void onMqttConnect(bool sessionPresent)
 {
   DeviceLog::write("[mqtt] connected, sessionPresent=%d\n", sessionPresent ? 1 : 0);
@@ -80,19 +140,19 @@ static void onMqttMessage(const espMqttClientTypes::MessageProperties &propertie
     if (command == "sos")
     {
       StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
-      StatusLed::playMorse(CRGB::White, StatusLed::MORSE_SOS);
+      StatusLed::playMorse(StatusLed::COLOUR_SOS, StatusLed::MORSE_SOS);
     }
     else if (command == "livez")
     {
       StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
-      StatusLed::playMorse(CRGB::White, StatusLed::MORSE_R);
+      StatusLed::playMorse(StatusLed::COLOUR_LIVEZ, StatusLed::MORSE_R);
     }
     else
     {
       // Unknown payloads get a visible acknowledgement, not a fault: the
       // blue R signal must remain visible for every incoming message.
       DeviceLog::write("[mqtt] unknown command, replying HH\n");
-      StatusLed::playMorse(CRGB::White, StatusLed::MORSE_HH);
+      StatusLed::playMorse(StatusLed::COLOUR_UNKNOWN, StatusLed::MORSE_HH);
     }
   }
 }
@@ -185,10 +245,13 @@ void setup()
   DeviceLog::write("[boot] clientId=%s\n", clientId);
 
   WiFi.persistent(false);
-  WiFi.setAutoReconnect(true);
+  // The retry loop below owns reconnection so the backoff state stays local
+  // and deterministic; the SDK auto-reconnect would bypass it.
+  WiFi.setAutoReconnect(false);
   WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  startWifiRetryLoop();
 
   mqttClient.setCACert(rootCA);
   mqttClient.setCredentials(MQTT_USER, MQTT_PASS);
@@ -212,8 +275,18 @@ void loop()
   {
     // 1 = NO_SSID_AVAIL (AP not found), 4 = CONNECT_FAILED (auth), 3 = CONNECTED
     DeviceLog::write("[wifi] status=%d\n", static_cast<int>(wifiStatus));
+    if (wifiStatus == WL_CONNECTED)
+    {
+      stopWifiRetryLoop();
+    }
+    else if (lastWifiStatus == WL_CONNECTED)
+    {
+      startWifiRetryLoop();
+    }
     lastWifiStatus = wifiStatus;
   }
+
+  runWifiRetryLoop();
 
   if (reconnectMqtt && WiFi.isConnected() && millis() - lastReconnect > 5000)
   {

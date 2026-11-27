@@ -9,7 +9,6 @@ namespace StatusLed
 {
   static const CRGB COLOUR_SENT     = CRGB(0, 0, 255);     // blue
   static const CRGB COLOUR_RECEIVED = CRGB(0, 0, 255);     // blue
-  static const CRGB COLOUR_COMMAND  = CRGB::White;         // command Morse
   static const CRGB COLOUR_NETWORK  = CRGB(255, 165, 0);   // orange, solid
   static const CRGB COLOUR_BUSINESS = CRGB(255, 255, 0);   // yellow, solid
   static const CRGB COLOUR_HARDWARE = CRGB(255, 0, 0);     // red, solid
@@ -37,6 +36,9 @@ namespace StatusLed
   static uint16_t onMs = 0;
   static uint16_t offMs = 0;
   static uint32_t phaseStart = 0;
+  // Set when the current element is the last of its group: the following off
+  // period is the group gap, after which playback returns to Idle.
+  static bool finalElement = false;
   static enum class Phase : uint8_t { Idle, On, Off } phase = Phase::Idle;
 
   static void show(CRGB colour)
@@ -80,6 +82,14 @@ namespace StatusLed
       {
         offMs = 3 * MORSE_UNIT_MS;
       }
+    }
+
+    // The dark time after the final element is the inter-group gap, not the
+    // usual 1-unit element gap. This keeps blue R -> command reply at 1 s.
+    finalElement = (*cursor == '\0');
+    if (finalElement)
+    {
+      offMs = MORSE_GROUP_GAP_MS;
     }
 
     phase = Phase::On;
@@ -254,7 +264,14 @@ namespace StatusLed
     }
     else if (phase == Phase::Off && now - phaseStart >= offMs)
     {
-      startNextElement();
+      if (finalElement)
+      {
+        phase = Phase::Idle;
+      }
+      else
+      {
+        startNextElement();
+      }
     }
   }
 }
