@@ -16,7 +16,7 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 3. **Toolchain and flashing.** `esptool` was missing and had to be installed. The ESP32 core archive was repeatedly truncated, so it was pre-downloaded through ghproxy and size-checked. `EspMQTTClient` was installed by mistake and replaced with the correct `espMqttClient`. Silent serial output was caused by a missing `CDCOnBoot=cdc`; stale bootloader/partition data required a full flash of bootloader, partition table and app.
 
-4. **Network onboarding.** A 5 GHz SSID cannot be joined by this 2.4 GHz radio. A 2.4 GHz WPA3 hotspot produced IP `10.109.239.86`. The client id was initially all zeros because `WiFi.macAddress()` was read before radio init; it now uses `ESP.getEfuseMac()` and resolves to `esp32s3-c768cc`.
+4. **Network onboarding.** A 5 GHz SSID cannot be joined by this 2.4 GHz radio. A 2.4 GHz WPA3 hotspot produced a local DHCP address. The client id was initially all zeros because `WiFi.macAddress()` was read before radio init; it now uses `ESP.getEfuseMac()` and resolves to `esp32s3-xxxxxx`.
 
 5. **LED and command expansion.** After "sos sent but no blink" was reported, the LED type was corrected to FastLED/RMT on GPIO48. `livez` was added for Morse R (`.-.`). Command flashes were initially white; they now use red for `sos` and green for `livez`, with FastLED handling the WS2812 GRB byte order.
 
@@ -44,7 +44,7 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 | --- | --- |
 | Build and flash with `CDCOnBoot=cdc` | Otherwise sketch `Serial` never reaches USB |
 | Build with `PSRAM=opi` | The core default disables PSRAM, latching the red hardware fault and hiding all Morse |
-| Wi-Fi must be 2.4 GHz WPA3-Personal | The radio does not support 5 GHz; `REDMI Turbo 5 Max` is unusable |
+| Wi-Fi must be 2.4 GHz WPA3-Personal | The radio does not support 5 GHz; a 5 GHz-only handset cannot serve as the AP |
 | The onboard LED is GPIO48 WS2812 via FastLED/RMT, not GPIO2 | `digitalWrite` has no visible effect |
 | `secrets.h` is never committed | `config.h` uses `__has_include` for a clear error; only the template ships |
 | Morse codes use static storage | The queue stores `const char *`, never a stack `String` |

@@ -92,8 +92,12 @@ arduino-cli monitor -p COM3 -b 115200
 # [wifi] status=1   (NO_SSID_AVAIL: AP hidden, powered off, or 5 GHz only)
 
 # 3. Fully wired: the LED blinks and says so.
-mosquitto_sub -h "$HOST" -p 8883 --cafile emqxsl-ca.crt -u "$USER" -P "$PASS" -t 'device/#' -v &
-mosquitto_pub -h "$HOST" -p 8883 --cafile emqxsl-ca.crt -u "$USER" -P "$PASS" \
+#    The chain roots in DigiCert Global Root G2, which ships with every
+#    mainstream trust store, so mosquitto needs no --cafile here. If the host
+#    store lacks it, export the copy the firmware verifies against:
+#      sed -n 's/^ *"\(.*\)\\n".*$/\1/p' ca_cert.h > ca_cert.pem
+mosquitto_sub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" -t 'device/#' -v &
+mosquitto_pub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" \
   -q 1 -t system/command -m livez
 # device/state online          (retained, qos=1)
 # [mqtt] message system/command qos=1 retain=0 payload=livez

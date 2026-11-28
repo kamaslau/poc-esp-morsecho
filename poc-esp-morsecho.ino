@@ -84,6 +84,11 @@ static void onMqttConnect(bool sessionPresent)
 {
   DeviceLog::write("[mqtt] connected, sessionPresent=%d\n", sessionPresent ? 1 : 0);
   StatusLed::setFault(StatusLed::FAULT_NETWORK, false);
+  // This connection retries the subscribe and publish below, so a business
+  // fault from an earlier attempt is stale the moment this one starts. Clearing
+  // it here, rather than only on a command, keeps the yellow state honest: if
+  // this attempt fails too, the checks below latch it again.
+  StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
 
   uint16_t subId = mqttClient.subscribe(TOPIC_COMMAND, 1);
   DeviceLog::write("[mqtt] subscribe %s qos=1 packetId=%u\n", TOPIC_COMMAND, subId);
