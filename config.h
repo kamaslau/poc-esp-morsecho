@@ -37,6 +37,25 @@
 // Brightness (0-255) of all LED signalling.
 #define LED_BRIGHTNESS 160
 
+// Active buzzer: '+' to 3V3, '-' to GPIO4. The GPIO completes the circuit
+// by sinking, so LOW sounds and HIGH is silent. Verified on hardware: 3V3/GND
+// produced a continuous tone. It follows the LED's on/off edges so the audible
+// rhythm matches the visual one. A piezo active buzzer draws roughly 6-25 mA,
+// within the GPIO's sink capability. Set BUZZER_ACTIVE_HIGH to 1 if the module
+// is wired the other way round ('+' to GPIO, '-' to GND).
+#define BUZZER_PIN 4
+#define BUZZER_ACTIVE_HIGH 0
+
+// Set to 0 when the board has no buzzer fitted. A one-wire active buzzer has
+// no feedback path, so availability is declared here rather than probed at
+// runtime. When disabled the sketch reports the absence once at boot, skips
+// every buzzer write and keeps signalling with the LED alone. This is a
+// supported configuration: it never latches a hardware fault and never stops
+// the device.
+#ifndef BUZZER_ENABLED
+#define BUZZER_ENABLED 1
+#endif
+
 // Morse timing: dot = 1 unit, dash = 3 units, element gap = 1 unit,
 // letter gap = 3 units. Every queued pattern ends with a dark gap so two
 // groups (e.g. blue R and the command reply) are easy to tell apart.

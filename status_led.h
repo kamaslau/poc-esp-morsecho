@@ -37,6 +37,11 @@ namespace StatusLed
   // Returns false when the mutex could not be allocated.
   bool begin();
 
+  // True when BUZZER_ENABLED is set. A one-wire active buzzer has no feedback
+  // path, so availability comes from configuration, not a runtime probe.
+  // When false the LED still signals and the device keeps running.
+  bool buzzerAvailable();
+
   // Set or clear a latched fault. Setting a fault drops queued patterns.
   void setFault(Fault fault, bool active);
 

@@ -10,9 +10,10 @@ An ESP32-S3 that announces itself over MQTT/TLS and answers commands by blinking
 | ------------------ | --------------------- | ---------------------------------------------------------------------------------------------------------- |
 | ESP32-S3 dev board | USB-C to host, `COM3` | native USB Serial/JTAG (`VID 303A:PID 1001`); compile with `CDCOnBoot=cdc` or sketch `Serial` stays silent |
 | Onboard WS2812     | GPIO48                | RMT-driven RGB pixel, **not** a plain GPIO LED — `digitalWrite(GPIO2, HIGH)` produces no visible output    |
+| Active buzzer      | `+` to 3V3, `-` to GPIO4 | low-level triggered: GPIO LOW completes the circuit and sounds; HIGH is silent                         |
 | Wi-Fi              | 2.4 GHz station       | the radio is 2.4 GHz only; a 5 GHz-only SSID cannot be joined                                              |
 
-The board is a QFN56 module with 8 MB PSRAM and 16 MB flash (rev v0.2). The image header is written as 4 MB because the stock partition table only addresses 4 MB; the remaining flash is unused here. No extra wiring is assumed: the LED already on the board is the only output.
+The board is a QFN56 module with 8 MB PSRAM and 16 MB flash (rev v0.2). The image header is written as 4 MB because the stock partition table only addresses 4 MB; the remaining flash is unused here. The only extra wiring is the active buzzer on GPIO4; the LED is already on the board.
 
 ## Topics
 
@@ -33,22 +34,28 @@ Both run at QoS 1. `device/state` is retained, so a subscriber that arrives late
 
 Payloads are single words, so a rule can compare them. Playback events and diagnostics go to the serial log, not into `device/state`. The command topic is deliberately not retained: replaying `sos` to a device that reconnects would blink it for nobody.
 
-## LED signals
+## LED and buzzer signals
 
-The single onboard WS2812 carries both traffic and fault state. Faults are latched solid colours and outrank every Morse pattern.
+The single onboard WS2812 carries traffic and fault state; the active buzzer mirrors the visual rhythm. Faults are latched solid colours and outrank every Morse pattern — and are **completely silent**.
 
-| State            | Colour / pattern            | Trigger                                                    |
-| ---------------- | --------------------------- | ---------------------------------------------------------- |
-| Message sent     | blue `.-.-.` (AR)           | Any MQTT publish, e.g. the `online` state                  |
-| Message received | blue `.-.` (R)              | Any MQTT message on a subscribed topic                     |
-| `sos`            | red `... --- ...`           | After the blue R above, on the command topic               |
-| `livez`          | green `.-.`                 | After the blue R above, on the command topic               |
-| Unknown payload  | white `.... ....` (HH)      | After the blue R above, on the command topic               |
-| Network fault    | solid orange                | Wi-Fi disconnected or MQTT link lost; cleared on reconnect |
-| Business fault   | solid yellow                | MQTT subscribe/publish returns packet id 0                 |
-| Hardware fault   | solid red                   | LittleFS mount, PSRAM or LED mutex init fails              |
+| State            | Colour / pattern            | Buzzer       | Trigger                                                    |
+| ---------------- | --------------------------- | ------------ | ---------------------------------------------------------- |
+| Message sent     | blue `.-.-.` (AR)           | follows LED  | Any MQTT publish, e.g. the `online` state                  |
+| Message received | blue `.-.` (R)              | follows LED  | Any MQTT message on a subscribed topic                     |
+| `sos`            | red `... --- ...`           | follows LED  | After the blue R above, on the command topic               |
+| `livez`          | green `.-.`                 | follows LED  | After the blue R above, on the command topic               |
+| Unknown payload  | white `.... ....` (HH)      | follows LED  | After the blue R above, on the command topic               |
+| Network fault    | solid orange                | silent       | Wi-Fi disconnected or MQTT link lost; cleared on reconnect |
+| Business fault   | solid yellow                | silent       | MQTT subscribe/publish returns packet id 0                 |
+| Hardware fault   | solid red                   | silent       | LittleFS mount, PSRAM or LED mutex init fails              |
 
 Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`. Each pattern finishes with a 1 s dark gap before the next one starts.
+
+The buzzer is driven from `show()`, the single exit point for every LED transition, so sound and light switch in the same call. The 1 s inter-group gap is silent as well. A latched fault is the exception: the LED holds its solid colour while the buzzer is explicitly muted, so a fault is visible but never audible. The boot self-test beeps three short tones in step with its white blinks.
+
+### No buzzer fitted
+
+The buzzer is optional. A one-wire active buzzer has no feedback path, so availability is declared with `BUZZER_ENABLED` in `config.h` rather than probed at runtime. With `BUZZER_ENABLED 0` the sketch logs `[buzzer] unavailable (BUZZER_ENABLED=0); LED-only, continuing` once at boot, reports `buzzer=0` in the self-check line, compiles out every buzzer write, and keeps MQTT and LED signalling untouched. An unavailable buzzer is a supported configuration — it never latches a hardware fault and never stops the device. To report the condition upstream, read the boot log; `device/state` stays reserved for the retained presence bit.
 
 ## Usage
 
@@ -67,7 +74,7 @@ Wi-Fi reconnection is owned by the sketch, not by the SDK auto-reconnect. While 
 
 ### Morse timing
 
-Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. `sos` takes about 5.4 s, `livez` about 1.4 s, `HH` about 3.4 s. Every queued pattern then ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s; the same gap separates successive command replies. `sos` flashes red, `livez` green, and the unknown-command `HH` reply stays white; FastLED handles the WS2812 GRB byte order. A three-blink white self-test at boot confirms the LED path without needing an MQTT command.
+Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. `sos` takes about 5.4 s, `livez` about 1.4 s, `HH` about 3.4 s. Every queued pattern then ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. `sos` flashes red, `livez` green, and the unknown-command `HH` reply stays white; FastLED handles the WS2812 GRB byte order. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command.
 
 ## Verify
 
@@ -101,7 +108,9 @@ Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds a
 
 **A retained state, not a retained command.** Replaying `sos` to a device that reconnects would blink it for nobody. The retained value is the presence bit, which is readable at any time without a round trip.
 
-**Morse as the acknowledgement channel.** The board has no display and no extra wiring. The WS2812 is already there, so a command can be confirmed at a glance without adding hardware. `sos` is the obvious distress pattern; `livez` is a liveness check that prints an R — distinct enough from SOS to tell the two apart without counting dots. An unrecognised payload gets HH ("copy that, unrecognised") instead of silence, so a typo still produces a visible reply rather than looking like a dead device.
+**Morse as the acknowledgement channel.** The board has no display. The WS2812 is already there, so a command can be confirmed at a glance; the optional active buzzer adds the same confirmation by ear for someone not looking at the board. `sos` is the obvious distress pattern; `livez` is a liveness check that prints an R — distinct enough from SOS to tell the two apart without counting dots. An unrecognised payload gets HH ("copy that, unrecognised") instead of silence, so a typo still produces a visible and audible reply rather than looking like a dead device.
+
+**An active buzzer, muted on faults.** An active buzzer needs only one GPIO and a single `digitalWrite` per edge; a passive one would require a PWM channel and a continuous square wave for the same Morse rhythm. Since Morse encodes dots and dashes in duration, not pitch, the fixed tone is sufficient. The buzzer is driven from `show()`, so it cannot drift out of step with the LED; latched faults bypass the sound path entirely, keeping a fault state visible without a perpetual alarm. `BUZZER_ACTIVE_HIGH` records the wiring polarity: `+` on 3V3 and `-` on GPIO4 means the pin sinks current and LOW sounds.
 
 **Native USB CDC, not hardware Serial.** On this board `Serial` maps to the USB Serial/JTAG peripheral only when `CDCOnBoot=cdc` is set. Without it the ROM bootloader talks but the sketch is silent, which looks exactly like a bricked board.
 

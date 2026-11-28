@@ -34,6 +34,10 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 12. **Code-quality pass.** Morse strings and command colours are declared `extern` in the header and defined once in `status_led.cpp`; header-local `static const CRGB` objects otherwise produced a copy per translation unit. Unused diagnostics (`StatusLed::faults`, `DeviceLog::fileCount` / `totalBytes`) and an unused task handle were removed, the two identical traffic-blue constants were merged, and repeated backoff/log-capacity/reconnect literals were centralised.
 
+13. **Active buzzer on GPIO4.** The module was bench-tested on 3V3/GND for a continuous tone, then wired with `+` on 3V3 and `-` on GPIO4 — the pin sinks current, so LOW sounds and HIGH is silent (`BUZZER_ACTIVE_HIGH 0`). A passive buzzer was rejected: Morse encodes dot/dash in duration, not pitch, so a fixed-tone active device needs only one GPIO and no PWM. Synchronisation is a single hook in `show()`, the one exit point for all LED transitions; sound follows the same edges including the 1 s group gap. Faults are the deliberate exception: `update()` sets `buzzerMuted` from the active fault mask before rendering, so a latched solid colour is completely silent. Only the main loop writes the pin, so no new cross-core state was introduced. The boot self-test now beeps in step with its three white blinks.
+
+14. **Buzzer unavailability is non-fatal.** A one-wire active buzzer cannot be probed at runtime, so `BUZZER_ENABLED` in `config.h` declares whether the module is fitted. With it set to 0 the audio path is compiled out, `StatusLed::begin()` logs a single `[buzzer] unavailable ... LED-only, continuing` line and the boot self-check reports `buzzer=0`. LED signalling and MQTT continue unchanged: no `FAULT_HARDWARE` latch, no abort. Reporting stays in the serial log, the established diagnostic channel; `device/state` keeps its retained `online` contract.
+
 ## Constraints to read before changing code
 
 | Constraint | Reason |
@@ -46,6 +50,10 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 | Morse codes use static storage | The queue stores `const char *`, never a stack `String` |
 | Shared constants have one definition | `extern` in `status_led.h`, defined once in `status_led.cpp`; header-local `static const CRGB` duplicates the object per translation unit |
 | Each pattern ends with a 1 s dark gap | Without it, blue R and the command reply run together; `MORSE_GROUP_GAP_MS` owns the separation |
+| Buzzer polarity is `BUZZER_ACTIVE_HIGH 0` | `+` on 3V3, `-` on GPIO4: the pin sinks, so LOW sounds. Flipping it makes the buzzer sound continuously at boot and during faults |
+| Latched faults mute the buzzer | A solid colour is a status, not an alarm; `buzzerMuted` is set in `update()` before any `show()` call |
+| A missing buzzer is not a hardware fault | `BUZZER_ENABLED 0` compiles out the audio path, logs one report and keeps LED/MQTT running; only real self-check failures latch `FAULT_HARDWARE` |
+| Only the main loop writes the buzzer pin | `setBuzzer()` is called from `show()` on the loop task; MQTT callbacks stay enqueue-only |
 | MQTT callbacks must not block | They run on the espMqttClient task and only enqueue and log |
 | Latched faults outrank traffic patterns | Recovery traffic such as the republished `online` must still be visible, so clearing a fault keeps the queue |
 | The command topic is not retained | Replaying `sos` after reconnect would blink at nobody; only `device/state` is retained |
@@ -54,8 +62,8 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 ## File map
 
 - `poc-esp-morsecho.ino` — setup/loop, MQTT callbacks, command dispatch, Wi-Fi/MQTT reconnect state
-- `status_led.h/.cpp` — WS2812 state machine, Morse queue, fault latching and priority
-- `config.h` — non-sensitive settings, `secrets.h` guard, topics, GPIO, timing, log caps, Wi-Fi backoff
+- `status_led.h/.cpp` — WS2812 and buzzer state machine, Morse queue, fault latching and priority
+- `config.h` — non-sensitive settings, `secrets.h` guard, topics, LED/buzzer GPIO, timing, log caps, Wi-Fi backoff
 - `ca_cert.h` — DigiCert Global Root G2 PEM
 - `log.h/.cpp` — serial + LittleFS dual write, FIFO rotation, mutex
 - `secrets.example.h` — credential template; copy to `secrets.h` and fill in
@@ -70,7 +78,7 @@ arduino-cli upload --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" -p COM3 
 arduino-cli monitor -p COM3 -b 115200
 ```
 
-End-to-end criteria: `device/state` is retained QoS 1 `online`; `sos`, `livez` and any unknown payload produce blue R, a 1 s dark gap, then red SOS, green R or white HH, followed by another 1 s gap; network fault is solid orange, business fault yellow, hardware fault red. With the AP absent, logs show `[wifi] reconnect attempt=N wait=... ms` with waits 2000, 4000, 8000 ... capped at 60000, followed by `[wifi] retry loop ended after N attempt(s)` on recovery.
+End-to-end criteria: `device/state` is retained QoS 1 `online`; `sos`, `livez` and any unknown payload produce blue R, a 1 s dark gap, then red SOS, green R or white HH, followed by another 1 s gap — with the buzzer sounding on every lit edge and silent in every gap; network fault is solid orange, business fault yellow, hardware fault red, all three completely silent. With the AP absent, logs show `[wifi] reconnect attempt=N wait=... ms` with waits 2000, 4000, 8000 ... capped at 60000, followed by `[wifi] retry loop ended after N attempt(s)` on recovery.
 
 ## Not implemented
 

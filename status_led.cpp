@@ -22,9 +22,26 @@ namespace StatusLed
   static const CRGB COLOUR_BUSINESS = CRGB(255, 255, 0);   // yellow, solid
   static const CRGB COLOUR_HARDWARE = CRGB(255, 0, 0);     // red, solid
 
+#if BUZZER_ENABLED
+#if BUZZER_ACTIVE_HIGH
+  static const int BUZZER_ON_LEVEL = HIGH;
+  static const int BUZZER_OFF_LEVEL = LOW;
+#else
+  static const int BUZZER_ON_LEVEL = LOW;
+  static const int BUZZER_OFF_LEVEL = HIGH;
+#endif
+#endif
+
   static CRGB leds[LED_COUNT];
   static CRGB lastColour = CRGB::Black;
   static SemaphoreHandle_t stateMutex = nullptr;
+
+  // Both are touched only by the main loop: update() sets the mute flag from
+  // the fault state, show() derives the buzzer level from the LED colour.
+  static bool buzzerMuted = false;
+#if BUZZER_ENABLED
+  static bool lastBuzzerOn = false;
+#endif
 
   // Bounded queue shared with the MQTT task. Codes must have static lifetime.
   static const size_t QUEUE_SIZE = 8;
@@ -50,8 +67,30 @@ namespace StatusLed
   static bool finalElement = false;
   static enum class Phase : uint8_t { Idle, On, Off } phase = Phase::Idle;
 
+  // Sound follows the LED edges on the same call, so the buzzer and the
+  // WS2812 switch within microseconds of each other. Latched faults are
+  // solid colours and must stay silent, hence buzzerMuted.
+  static void setBuzzer(bool on)
+  {
+#if BUZZER_ENABLED
+    if (on == lastBuzzerOn)
+    {
+      return;
+    }
+    lastBuzzerOn = on;
+    digitalWrite(BUZZER_PIN, on ? BUZZER_ON_LEVEL : BUZZER_OFF_LEVEL);
+#else
+    // No buzzer fitted: LED-only operation. Keep the signature so show()
+    // needs no conditional and the audio path can be compiled out entirely.
+    (void)on;
+#endif
+  }
+
   static void show(CRGB colour)
   {
+    // Update the buzzer before the early return: a fault can be cleared while
+    // the LED colour is unchanged, and the sound state still needs to follow.
+    setBuzzer(!buzzerMuted && colour != CRGB::Black);
     if (colour == lastColour)
     {
       return;
@@ -106,15 +145,32 @@ namespace StatusLed
     show(jobColour);
   }
 
+  bool buzzerAvailable()
+  {
+    return BUZZER_ENABLED != 0;
+  }
+
   bool begin()
   {
+#if BUZZER_ENABLED
+    pinMode(BUZZER_PIN, OUTPUT);
+    digitalWrite(BUZZER_PIN, BUZZER_OFF_LEVEL);
+    lastBuzzerOn = false;
+#else
+    // Report once and carry on: LED-only signalling is a supported mode, not
+    // a hardware fault, so setup() never latches FAULT_HARDWARE or stops.
+    DeviceLog::write("[buzzer] unavailable (BUZZER_ENABLED=0); LED-only, continuing\n");
+#endif
+
     FastLED.addLeds<WS2812, LED_PIN, GRB>(leds, LED_COUNT);
     FastLED.setBrightness(LED_BRIGHTNESS);
     stateMutex = xSemaphoreCreateMutex();
     const bool ok = stateMutex != nullptr;
 
     show(CRGB::Black);
-    // Boot self-test: three white blinks prove the LED path without MQTT.
+    // Boot self-test: three white blinks (and matching short beeps when a
+    // buzzer is fitted) prove the output paths without MQTT. The buzzer is
+    // not muted during this test.
     for (uint8_t i = 0; i < 3; ++i)
     {
       show(CRGB::White);
@@ -210,6 +266,10 @@ namespace StatusLed
       fault = activeFaults;
       xSemaphoreGive(stateMutex);
     }
+
+    // Solid fault colours are silent. Set this before any show() call so the
+    // latch silences the buzzer on the very next loop tick (<= 10 ms).
+    buzzerMuted = fault != FAULT_NONE;
 
     if (fault != FAULT_NONE)
     {

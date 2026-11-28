@@ -234,8 +234,9 @@ void setup()
   const bool ledOk = StatusLed::begin();
 
   DeviceLog::write("\n[boot] ESP32-S3 MQTT Morsecho\n");
-  DeviceLog::write("[boot] selfcheck log=%d psram=%d led=%d\n",
-                   logOk ? 1 : 0, psramOk ? 1 : 0, ledOk ? 1 : 0);
+  DeviceLog::write("[boot] selfcheck log=%d psram=%d led=%d buzzer=%d\n",
+                   logOk ? 1 : 0, psramOk ? 1 : 0, ledOk ? 1 : 0,
+                   StatusLed::buzzerAvailable() ? 1 : 0);
 
   if (!logOk || !psramOk || !ledOk)
   {
