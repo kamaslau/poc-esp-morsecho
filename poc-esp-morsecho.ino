@@ -10,7 +10,6 @@
 
 // espMqttClient runs its own network loop on a dedicated task.
 espMqttClientSecure mqttClient(espMqttClientTypes::UseInternalTask::NO);
-static TaskHandle_t mqttTaskHandle = nullptr;
 
 static bool reconnectMqtt = false;
 static uint32_t lastReconnect = 0;
@@ -23,6 +22,13 @@ static uint16_t wifiRetryCount = 0;
 static uint32_t wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
 static uint32_t wifiLastAttemptMs = 0;
 
+// Shared by loop start and stop: a new outage always begins at the base delay.
+static void resetWifiBackoff()
+{
+  wifiRetryCount = 0;
+  wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+}
+
 static void startWifiRetryLoop()
 {
   if (wifiRetryActive)
@@ -30,8 +36,7 @@ static void startWifiRetryLoop()
     return;
   }
   wifiRetryActive = true;
-  wifiRetryCount = 0;
-  wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+  resetWifiBackoff();
   wifiLastAttemptMs = millis();
   DeviceLog::write("[wifi] retry loop started, first wait=%lu ms\n",
                    static_cast<unsigned long>(wifiRetryDelayMs));
@@ -46,8 +51,7 @@ static void stopWifiRetryLoop()
   DeviceLog::write("[wifi] retry loop ended after %u attempt(s)\n",
                    static_cast<unsigned>(wifiRetryCount));
   wifiRetryActive = false;
-  wifiRetryCount = 0;
-  wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+  resetWifiBackoff();
 }
 
 static void runWifiRetryLoop()
@@ -264,7 +268,7 @@ void setup()
   mqttClient.onPublish(onMqttPublish);
   mqttClient.onSubscribe(onMqttSubscribe);
 
-  xTaskCreatePinnedToCore(mqttLoopTask, "mqtt-loop", 8192, nullptr, 1, &mqttTaskHandle, 0);
+  xTaskCreatePinnedToCore(mqttLoopTask, "mqtt-loop", 8192, nullptr, 1, nullptr, 0);
 }
 
 void loop()
@@ -288,7 +292,8 @@ void loop()
 
   runWifiRetryLoop();
 
-  if (reconnectMqtt && WiFi.isConnected() && millis() - lastReconnect > 5000)
+  if (reconnectMqtt && WiFi.isConnected() &&
+      millis() - lastReconnect > MQTT_RECONNECT_DELAY_MS)
   {
     connectMqtt();
   }

@@ -14,8 +14,4 @@ namespace DeviceLog
 
   // Write one formatted line to Serial and to the current log file.
   void write(const char *fmt, ...);
-
-  // Diagnostics used by tests and the status report.
-  size_t fileCount();
-  size_t totalBytes();
 }

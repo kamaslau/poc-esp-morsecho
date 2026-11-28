@@ -19,6 +19,10 @@ namespace DeviceLog
   // access to the rotation state and to LittleFS.
   static SemaphoreHandle_t logMutex = nullptr;
 
+  // Headroom above the cap so rotation can still see an over-full directory
+  // (for example after an unexpected reset) before pruning it.
+  static constexpr size_t LOG_LIST_CAPACITY = LOG_MAX_FILES + 4;
+
   static String fileName(uint32_t id)
   {
     char name[32];
@@ -78,20 +82,21 @@ namespace DeviceLog
   {
     for (;;)
     {
-      LogFile files[LOG_MAX_FILES + 4];
-      size_t n = listFiles(files, LOG_MAX_FILES + 4);
+      LogFile files[LOG_LIST_CAPACITY];
+      size_t n = listFiles(files, LOG_LIST_CAPACITY);
       if (n <= maxFiles)
       {
         return;
       }
-      size_t removeCount = n - maxFiles;
-      if (removeCount > n)
+      bool removed = false;
+      for (size_t i = 0; i < n - maxFiles; ++i)
       {
-        removeCount = n;
+        removed |= LittleFS.remove(fileName(files[i].id));
       }
-      for (size_t i = 0; i < removeCount; ++i)
+      // Avoid spinning forever if the filesystem refuses to delete.
+      if (!removed)
       {
-        LittleFS.remove(fileName(files[i].id));
+        return;
       }
     }
   }
@@ -107,6 +112,11 @@ namespace DeviceLog
   bool begin()
   {
     logMutex = xSemaphoreCreateMutex();
+    if (logMutex == nullptr)
+    {
+      Serial.println("[log] mutex allocation failed; file logging disabled");
+      return false;
+    }
 
     if (!LittleFS.begin(false))
     {
@@ -120,12 +130,12 @@ namespace DeviceLog
 
     xSemaphoreTake(logMutex, portMAX_DELAY);
 
-    LogFile files[LOG_MAX_FILES + 4];
-    size_t n = listFiles(files, LOG_MAX_FILES + 4);
+    LogFile files[LOG_LIST_CAPACITY];
+    size_t n = listFiles(files, LOG_LIST_CAPACITY);
     if (n > LOG_MAX_FILES)
     {
       prune(LOG_MAX_FILES);
-      n = listFiles(files, LOG_MAX_FILES + 4);
+      n = listFiles(files, LOG_LIST_CAPACITY);
     }
 
     if (n > 0)
@@ -186,36 +196,5 @@ namespace DeviceLog
       currentSize += static_cast<size_t>(len);
     }
     xSemaphoreGive(logMutex);
-  }
-
-  size_t fileCount()
-  {
-    if (!ready || logMutex == nullptr)
-    {
-      return 0;
-    }
-    xSemaphoreTake(logMutex, portMAX_DELAY);
-    LogFile files[LOG_MAX_FILES + 4];
-    size_t n = listFiles(files, LOG_MAX_FILES + 4);
-    xSemaphoreGive(logMutex);
-    return n;
-  }
-
-  size_t totalBytes()
-  {
-    if (!ready || logMutex == nullptr)
-    {
-      return 0;
-    }
-    xSemaphoreTake(logMutex, portMAX_DELAY);
-    LogFile files[LOG_MAX_FILES + 4];
-    size_t n = listFiles(files, LOG_MAX_FILES + 4);
-    size_t total = 0;
-    for (size_t i = 0; i < n; ++i)
-    {
-      total += files[i].size;
-    }
-    xSemaphoreGive(logMutex);
-    return total;
   }
 }

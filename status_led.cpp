@@ -7,8 +7,17 @@
 
 namespace StatusLed
 {
-  static const CRGB COLOUR_SENT     = CRGB(0, 0, 255);     // blue
-  static const CRGB COLOUR_RECEIVED = CRGB(0, 0, 255);     // blue
+  // Single definitions for the constants declared in status_led.h.
+  const char MORSE_AR[]  = ".-.-.";
+  const char MORSE_R[]   = ".-.";
+  const char MORSE_SOS[] = "...  ---  ...";
+  const char MORSE_HH[]  = "....  ....";
+
+  const CRGB COLOUR_SOS     = CRGB(255, 0, 0);   // red, blinking reply
+  const CRGB COLOUR_LIVEZ   = CRGB(0, 255, 0);   // green, blinking reply
+  const CRGB COLOUR_UNKNOWN = CRGB::White;       // white, blinking reply
+
+  static const CRGB COLOUR_TRAFFIC = CRGB(0, 0, 255);     // blue, sent/received
   static const CRGB COLOUR_NETWORK  = CRGB(255, 165, 0);   // orange, solid
   static const CRGB COLOUR_BUSINESS = CRGB(255, 255, 0);   // yellow, solid
   static const CRGB COLOUR_HARDWARE = CRGB(255, 0, 0);     // red, solid
@@ -43,7 +52,7 @@ namespace StatusLed
 
   static void show(CRGB colour)
   {
-    if (colour.r == lastColour.r && colour.g == lastColour.g && colour.b == lastColour.b)
+    if (colour == lastColour)
     {
       return;
     }
@@ -143,13 +152,13 @@ namespace StatusLed
   void signalSent()
   {
     DeviceLog::write("[led] queued blue AR (sent)\n");
-    enqueue(COLOUR_SENT, MORSE_AR);
+    enqueue(COLOUR_TRAFFIC, MORSE_AR);
   }
 
   void signalReceived()
   {
     DeviceLog::write("[led] queued blue R (received)\n");
-    enqueue(COLOUR_RECEIVED, MORSE_R);
+    enqueue(COLOUR_TRAFFIC, MORSE_R);
   }
 
   void playMorse(CRGB colour, const char *code)
@@ -190,18 +199,6 @@ namespace StatusLed
       DeviceLog::write("[led] fault %s %s\n", faultName(fault),
                        active ? "latched" : "cleared");
     }
-  }
-
-  uint8_t faults()
-  {
-    if (stateMutex == nullptr)
-    {
-      return FAULT_NONE;
-    }
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
-    const uint8_t value = activeFaults;
-    xSemaphoreGive(stateMutex);
-    return value;
   }
 
   void update()

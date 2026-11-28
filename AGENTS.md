@@ -32,6 +32,8 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 11. **Inter-group gap.** Each queued pattern now ends with a 1 s dark gap (`MORSE_GROUP_GAP_MS`); the final element's off period is extended instead of adding another phase, so the pause is exactly 1 s from last blink to the next group. A received `livez` therefore shows blue R, 1 s dark, green R, 1 s dark. Latching a fault still resets the player immediately.
 
+12. **Code-quality pass.** Morse strings and command colours are declared `extern` in the header and defined once in `status_led.cpp`; header-local `static const CRGB` objects otherwise produced a copy per translation unit. Unused diagnostics (`StatusLed::faults`, `DeviceLog::fileCount` / `totalBytes`) and an unused task handle were removed, the two identical traffic-blue constants were merged, and repeated backoff/log-capacity/reconnect literals were centralised.
+
 ## Constraints to read before changing code
 
 | Constraint | Reason |
@@ -42,6 +44,7 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 | The onboard LED is GPIO48 WS2812 via FastLED/RMT, not GPIO2 | `digitalWrite` has no visible effect |
 | `secrets.h` is never committed | `config.h` uses `__has_include` for a clear error; only the template ships |
 | Morse codes use static storage | The queue stores `const char *`, never a stack `String` |
+| Shared constants have one definition | `extern` in `status_led.h`, defined once in `status_led.cpp`; header-local `static const CRGB` duplicates the object per translation unit |
 | Each pattern ends with a 1 s dark gap | Without it, blue R and the command reply run together; `MORSE_GROUP_GAP_MS` owns the separation |
 | MQTT callbacks must not block | They run on the espMqttClient task and only enqueue and log |
 | Latched faults outrank traffic patterns | Recovery traffic such as the republished `online` must still be visible, so clearing a fault keeps the queue |

@@ -20,17 +20,18 @@ namespace StatusLed
     FAULT_HARDWARE = 1 << 2,  // PSRAM / filesystem / LED failure -> solid red
   };
 
-  // Morse sequences, kept here so callers and the module share one definition.
-  static const char MORSE_AR[]  = ".-.-.";       // "AR": outgoing message
-  static const char MORSE_R[]   = ".-.";         // "R": incoming message
-  static const char MORSE_SOS[] = "...  ---  ..."; // "SOS": command
-  static const char MORSE_HH[]  = "....  ....";    // "HH": unknown command
+  // Morse sequences and command-reply colours are declared here and defined
+  // exactly once in status_led.cpp, so every translation unit shares one copy.
+  // A red SOS is a blinking pattern, distinct from the solid red hardware
+  // fault; FastLED maps CRGB values to the WS2812 byte order.
+  extern const char MORSE_AR[];    // "AR": outgoing message
+  extern const char MORSE_R[];     // "R": incoming message
+  extern const char MORSE_SOS[];   // "SOS": command
+  extern const char MORSE_HH[];    // "HH": unknown command
 
-  // Command-reply colours. A red SOS is a blinking pattern, distinct from the
-  // solid red hardware fault; FastLED maps CRGB values to the WS2812 byte order.
-  static const CRGB COLOUR_SOS     = CRGB(255, 0, 0); // red
-  static const CRGB COLOUR_LIVEZ   = CRGB(0, 255, 0); // green
-  static const CRGB COLOUR_UNKNOWN = CRGB::White;     // white
+  extern const CRGB COLOUR_SOS;     // red
+  extern const CRGB COLOUR_LIVEZ;   // green
+  extern const CRGB COLOUR_UNKNOWN; // white
 
   // Initialise FastLED, create the mutex and run the boot self-test (white).
   // Returns false when the mutex could not be allocated.
@@ -38,7 +39,6 @@ namespace StatusLed
 
   // Set or clear a latched fault. Setting a fault drops queued patterns.
   void setFault(Fault fault, bool active);
-  uint8_t faults();
 
   // Queue patterns from either core. update() plays them on the main loop.
   void signalSent();      // blue AR

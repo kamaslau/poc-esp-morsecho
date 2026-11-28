@@ -24,6 +24,9 @@
 #define WIFI_RETRY_BASE_MS 2000
 #define WIFI_RETRY_MAX_MS 60000
 
+// Minimum interval between MQTT connection attempts while Wi-Fi is up.
+#define MQTT_RECONNECT_DELAY_MS 5000
+
 // Topics
 #define TOPIC_STATE "device/state"
 #define TOPIC_COMMAND "system/command"
