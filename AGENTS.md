@@ -80,6 +80,20 @@ arduino-cli monitor -p COM3 -b 115200
 
 End-to-end criteria: `device/state` is retained QoS 1 `online`; `sos`, `livez` and any unknown payload produce blue R, a 1 s dark gap, then red SOS, green R or white HH, followed by another 1 s gap — with the buzzer sounding on every lit edge and silent in every gap; network fault is solid orange, business fault yellow, hardware fault red, all three completely silent. With the AP absent, logs show `[wifi] reconnect attempt=N wait=... ms` with waits 2000, 4000, 8000 ... capped at 60000, followed by `[wifi] retry loop ended after N attempt(s)` on recovery.
 
+## Open issues
+
+Known defects and risks that were found but deliberately not fixed. Each entry carries the evidence and the shape of the fix, so the next person starts from what is known instead of rediscovering it.
+
+| # | Issue | Where | What it looks like | Fix |
+| --- | --- | --- | --- | --- |
+| 1 | `connect()` and `loop()` run on different tasks | `.ino:12`, `.ino:277`, `.ino:304` | `UseInternalTask::NO` turns off the task the library would start, then `xTaskCreatePinnedToCore` starts one that only calls `loop()`. `connectMqtt()` still runs on the Arduino loop task, so `connect()` and `loop()` touch the same client from two tasks. The library protects its outbox with a semaphore, but `_state` is read outside it (`src/MqttClient.cpp:110` in espMqttClient), so this is undefined behaviour rather than a reliable crash. | Delete `UseInternalTask::NO` and the `xTaskCreate` call: the constructor already starts a worker and accepts `priority` and `core`. If the split has to stay, route the connect request through the worker instead of calling `connect()` from `loop()`. |
+| 2 | Cross-task flags have no `volatile` | `.ino:14-15` | `reconnectMqtt` and `lastReconnect` are written by the mqtt task (`onMqttDisconnect`, `.ino:115`) and the esp_event task (`onWiFiEvent`, `.ino:191, 197`), then read by `loop()` (`.ino:301`). A bool does not tear in practice, but this is a data race; an optimiser that hoists the read turns reconnection into a no-op that only a power cycle fixes. | Mark both `volatile`, or keep them under a `portMUX_TYPE`. |
+| 3 | LittleFS writes from the Wi-Fi event task | `.ino:190, 195` → `log.cpp:131-159` | `onWiFiEvent` calls `DeviceLog::write`, which takes a mutex and writes to LittleFS. The esp_event task blocks on file IO, so later Wi-Fi events queue behind it — worst during a disconnect/reconnect storm, which is exactly when the log is needed. | Have the callback set a flag and let `loop()` write the line. |
+| 4 | A full Morse queue drops patterns silently | `status_led.cpp:184-198` | `enqueue` returns without a log when the ring is full (8 slots, 7 usable). Two commands in quick succession can lose one reply, which reads as "the device ignored me". | Count the drops and log the count from `loop()` — not from the MQTT callback, see 3. |
+| 5 | The fault-clear change is not build-verified | `.ino:87-91` | The `FAULT_BUSINESS` clear added on 2026-11-28 has not been through `arduino-cli`: no ESP32 toolchain on the machine that made it. The call is identical in shape to `.ino:86`, but that is reasoning, not a build. | `arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" .` |
+
+Ranked by blast radius: 1 and 3 can cost a site visit, 2 is a latent trap, 4 is a diagnostic blind spot, 5 closes in one command. The missing last will is not listed here — it is a scope decision, recorded under *Not implemented* below.
+
 ## Not implemented
 
 - MQTT last will: a power loss leaves a stale retained `online`. A production build should let the broker publish `offline`.
