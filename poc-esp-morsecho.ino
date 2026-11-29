@@ -8,8 +8,9 @@
 #include "log.h"
 #include "status_led.h"
 
-// espMqttClient runs its own network loop on a dedicated task.
-espMqttClientSecure mqttClient(espMqttClientTypes::UseInternalTask::NO);
+// The library's internal task owns loop(); connect() is the only cross-task
+// entry point and the library resumes the task itself. Priority 1, core 0.
+espMqttClientSecure mqttClient(1, 0);
 
 static bool reconnectMqtt = false;
 static uint32_t lastReconnect = 0;
@@ -220,15 +221,6 @@ static void connectMqtt()
   }
 }
 
-static void mqttLoopTask(void *)
-{
-  for (;;)
-  {
-    mqttClient.loop();
-    vTaskDelay(1);
-  }
-}
-
 void setup()
 {
   Serial.begin(115200);
@@ -273,8 +265,6 @@ void setup()
   mqttClient.onMessage(onMqttMessage);
   mqttClient.onPublish(onMqttPublish);
   mqttClient.onSubscribe(onMqttSubscribe);
-
-  xTaskCreatePinnedToCore(mqttLoopTask, "mqtt-loop", 8192, nullptr, 1, nullptr, 0);
 }
 
 void loop()
