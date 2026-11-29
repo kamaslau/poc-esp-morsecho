@@ -36,7 +36,7 @@ namespace DeviceLog
   // log mutex is held, and rotation must not allocate.
   static void fileName(uint32_t id, char *out, size_t len)
   {
-    snprintf(out, len, "/log_%06u.txt", id);
+    snprintf(out, len, "/log_%06lu.txt", static_cast<unsigned long>(id));
   }
 
   // Collect existing log files in ascending id order.

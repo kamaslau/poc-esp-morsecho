@@ -35,6 +35,16 @@ static uint32_t wifiLastAttemptMs = 0;
 // tell an initial "disconnected" notification from a failed attempt.
 static bool wifiAttemptOpen = false;
 
+// Why the previous attempt ended. It picks the backoff ceiling: an absent AP is
+// cheap and urgent to re-check, anything else is a counterpart to back away
+// from slowly. Declared up with the state because the Arduino preprocessor puts
+// generated prototypes above every function, and they name this type.
+enum WifiFailKind : uint8_t
+{
+  WIFI_FAIL_NO_AP,
+  WIFI_FAIL_OTHER
+};
+
 // MQTT retry schedule, owned by the loop task for the same reason. It exists
 // because a broker that is throttling or banning the client id drops every
 // handshake: retrying every few seconds keeps the penalty alive, while a
@@ -56,10 +66,27 @@ static void resetMqttBackoff()
   mqttRetryDelayMs = MQTT_RETRY_BASE_MS;
 }
 
+// Advance the schedule after a failed attempt. The wait doubles from the base,
+// but an absent AP stops at the short ceiling: the point of retrying there is to
+// catch the AP the moment it comes back, not to protect a busy counterpart.
+static void advanceWifiBackoff(WifiFailKind kind, const char *why)
+{
+  const uint32_t ceiling = kind == WIFI_FAIL_NO_AP ? WIFI_NO_AP_RETRY_MAX_MS
+                                                   : WIFI_RETRY_MAX_MS;
+  const uint32_t doubled = wifiRetryDelayMs * 2;
+  wifiRetryDelayMs = doubled > ceiling ? ceiling : doubled;
+  // Anchor the wait at the failure, not at the begin(). A scan can easily take
+  // longer than the next wait, and measuring from begin() would then fire the
+  // retry immediately instead of waiting at all.
+  wifiLastAttemptMs = millis();
+  DeviceLog::write("[wifi] attempt failed: %s, next in %lu ms\n", why,
+                   static_cast<unsigned long>(wifiRetryDelayMs));
+}
+
 // Single entry point for starting an association, so the attempt window and
 // the "open" flag cannot drift apart. The driver rejects the call when it is
-// already connecting, in which case nothing was started and the attempt stays
-// closed so the retry loop can issue another one shortly.
+// already connecting; nothing was started then, so the attempt stays closed and
+// the refusal is charged to the backoff rather than retried immediately.
 static bool beginWifiAttempt()
 {
   wifiLastAttemptMs = millis();
@@ -67,48 +94,10 @@ static bool beginWifiAttempt()
   wifiAttemptOpen = started;
   if (!started)
   {
-    DeviceLog::write("[wifi] begin() refused while the driver is busy; retrying\n");
+    DeviceLog::write("[wifi] begin() refused (driver still connecting)\n");
+    advanceWifiBackoff(WIFI_FAIL_OTHER, "begin refused");
   }
   return started;
-}
-
-// Statuses that end an attempt in failure. Everything else — idle, idle while
-// connecting, plain disconnected — means the driver is still working on it.
-static bool wifiStatusIsTerminal(wl_status_t status)
-{
-  return status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED ||
-         status == WL_CONNECTION_LOST;
-}
-
-// Fold the link state into the attempt flag, once per loop tick. An attempt
-// that hangs without any status change is closed after the timeout so retries
-// cannot be withheld for the rest of the uptime. A failed attempt — not a
-// boot-time "disconnected" notification — is what earns the orange fault.
-static void updateWifiAttemptState()
-{
-  if (!wifiAttemptOpen)
-  {
-    return;
-  }
-  if (WiFi.isConnected())
-  {
-    wifiAttemptOpen = false;
-    return;
-  }
-  if (wifiStatusIsTerminal(WiFi.status()))
-  {
-    StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
-    wifiAttemptOpen = false;
-    return;
-  }
-  if (millis() - wifiLastAttemptMs >= WIFI_ATTEMPT_TIMEOUT_MS)
-  {
-    // A retry is the recovery, not a fault: the LED stays out of it and the
-    // next attempt is issued by the retry loop.
-    DeviceLog::write("[wifi] no link after %u ms; retrying\n",
-                     static_cast<unsigned>(WIFI_ATTEMPT_TIMEOUT_MS));
-    wifiAttemptOpen = false;
-  }
 }
 
 // The driver reports integers; a bare "status=6" in the log reads like a
@@ -136,6 +125,55 @@ static const char *wifiStatusName(wl_status_t status)
   }
 }
 
+// Statuses that end an attempt in failure. Everything else — idle, idle while
+// connecting, plain disconnected — means the driver is still working on it.
+static bool wifiStatusIsTerminal(wl_status_t status)
+{
+  return status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED ||
+         status == WL_CONNECTION_LOST;
+}
+
+// Fold the link state into the attempt flag, once per loop tick. An attempt
+// that hangs without any status change is closed after the timeout so retries
+// cannot be withheld for the rest of the uptime. A failed attempt — not a
+// boot-time "disconnected" notification — is what earns the orange fault.
+static void updateWifiAttemptState()
+{
+  if (!wifiAttemptOpen)
+  {
+    return;
+  }
+  if (WiFi.isConnected())
+  {
+    wifiAttemptOpen = false;
+    return;
+  }
+
+  const uint32_t age = millis() - wifiLastAttemptMs;
+  const wl_status_t status = WiFi.status();
+
+  // Only believe a terminal status once the driver has had time to scan.
+  // Straight after begin() the field still holds the previous attempt's verdict,
+  // which would close this attempt before it ran and make every retry blind.
+  if (age >= WIFI_SCAN_GRACE_MS && wifiStatusIsTerminal(status))
+  {
+    wifiAttemptOpen = false;
+    StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
+    advanceWifiBackoff(status == WL_NO_SSID_AVAIL ? WIFI_FAIL_NO_AP
+                                                  : WIFI_FAIL_OTHER,
+                       wifiStatusName(status));
+    return;
+  }
+
+  if (age >= WIFI_ATTEMPT_TIMEOUT_MS)
+  {
+    // A retry is the recovery, not a fault: the LED stays out of it and the
+    // next attempt is issued by the retry loop.
+    wifiAttemptOpen = false;
+    advanceWifiBackoff(WIFI_FAIL_OTHER, "no link within the window");
+  }
+}
+
 static void startWifiRetryLoop()
 {
   if (wifiRetryActive)
@@ -143,8 +181,14 @@ static void startWifiRetryLoop()
     return;
   }
   wifiRetryActive = true;
-  resetWifiBackoff();
-  wifiLastAttemptMs = millis();
+  // No reset here: the schedule may already have been advanced by the failure
+  // that started this loop (the first boot attempt), and rewinding it would
+  // make the "next in ..." line a lie. stopWifiRetryLoop() resets it after a
+  // real link, so the next outage still begins at the base delay.
+  if (wifiLastAttemptMs == 0)
+  {
+    wifiLastAttemptMs = millis();
+  }
   DeviceLog::write("[wifi] retry loop started, first wait=%lu ms\n",
                    static_cast<unsigned long>(wifiRetryDelayMs));
 }
@@ -186,9 +230,8 @@ static void runWifiRetryLoop()
   DeviceLog::write("[wifi] reconnect attempt=%u wait=%lu ms\n",
                    static_cast<unsigned>(wifiRetryCount),
                    static_cast<unsigned long>(wifiRetryDelayMs));
+  // The schedule advances when this attempt fails, in advanceWifiBackoff().
   beginWifiAttempt();
-  const uint32_t doubled = wifiRetryDelayMs * 2;
-  wifiRetryDelayMs = doubled > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : doubled;
 }
 
 static void onMqttConnect(bool sessionPresent)
@@ -401,8 +444,8 @@ void setup()
   }
 
   uint64_t chipId = ESP.getEfuseMac();
-  snprintf(clientId, sizeof(clientId), "esp32s3-%06x",
-           static_cast<uint32_t>(chipId & 0xFFFFFF));
+  snprintf(clientId, sizeof(clientId), "esp32s3-%06lx",
+           static_cast<unsigned long>(chipId & 0xFFFFFF));
   DeviceLog::write("[boot] clientId=%s\n", clientId);
   DeviceLog::write("[boot] will %s=%s qos=1 retain=1\n", TOPIC_STATE, STATE_OFFLINE);
 

@@ -18,11 +18,27 @@
 // Wi-Fi must be WPA3-Personal on the 2.4 GHz band.
 // MQTT is plain MQTT over TLS (port 8883), not WebSocket (8084).
 
-// Wi-Fi reconnect backoff. The retry loop waits WIFI_RETRY_BASE_MS before
-// its first attempt, then doubles the wait after each failed attempt up to
-// WIFI_RETRY_MAX_MS. The delay is reset when the link comes back.
+// Wi-Fi reconnect backoff. The retry loop waits WIFI_RETRY_BASE_MS before its
+// first attempt, then doubles the wait after each failed attempt. The delay is
+// reset when the link comes back.
+//
+// The ceiling depends on why the attempt failed. A present AP that rejects the
+// association is a counterpart worth backing off from, so the wait climbs to
+// WIFI_RETRY_MAX_MS. An absent AP is not a counterpart at all: an attempt costs
+// one scan and returns "no ssid", so the wait stops at WIFI_NO_AP_RETRY_MAX_MS.
+// Without the shorter ceiling the device sits idle for a minute after the AP
+// returns, which on a desk POC is the difference between "it reconnected" and
+// "it is dead".
 #define WIFI_RETRY_BASE_MS 2000
 #define WIFI_RETRY_MAX_MS 60000
+#define WIFI_NO_AP_RETRY_MAX_MS 8000
+
+// Minimum time an attempt stays open before a terminal status is believed. The
+// driver keeps the last status until it produces a new one, so a status read
+// immediately after begin() still shows the previous attempt's "no ssid"; read
+// too early, every retry would be closed in the same tick it was issued and the
+// log could never say what actually happened. Three seconds is about one scan.
+#define WIFI_SCAN_GRACE_MS 3000
 
 // Boot settle window. setup() finishes the on-device bring-up first (LittleFS
 // mount, PSRAM check, LED driver, the SDK's own tasks) and only then waits this
