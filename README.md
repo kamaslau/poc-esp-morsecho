@@ -51,11 +51,11 @@ The single onboard WS2812 carries traffic and fault state; the active buzzer mir
 
 Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`. Each pattern finishes with a 1 s dark gap before the next one starts.
 
-The buzzer is driven from `show()`, the single exit point for every LED transition, so sound and light switch in the same call. The 1 s inter-group gap is silent as well. A latched fault is the exception: the LED holds its solid colour while the buzzer is explicitly muted, so a fault is visible but never audible. The boot self-test beeps three short tones in step with its white blinks.
+The buzzer is driven from `show()`, the single exit point for every LED transition, so sound and light switch in the same call, including the silent 1 s gap. Latched faults mute it: the LED holds a solid colour while the buzzer stays quiet. The boot self-test beeps three short tones in step with its white blinks.
 
 ### No buzzer fitted
 
-The buzzer is optional. A one-wire active buzzer has no feedback path, so availability is declared with `BUZZER_ENABLED` in `config.h` rather than probed at runtime. With `BUZZER_ENABLED 0` the sketch logs `[buzzer] unavailable (BUZZER_ENABLED=0); LED-only, continuing` once at boot, reports `buzzer=0` in the self-check line, compiles out every buzzer write, and keeps MQTT and LED signalling untouched. An unavailable buzzer is a supported configuration — it never latches a hardware fault and never stops the device. To report the condition upstream, read the boot log; `device/state` stays reserved for the retained presence bit.
+The buzzer is optional. A one-wire active buzzer has no feedback path, so availability is declared with `BUZZER_ENABLED` in `config.h` rather than probed at runtime. With `BUZZER_ENABLED 0` the audio path is compiled out, one `[buzzer] unavailable` line is logged at boot, and the self-check reports `buzzer=0`; MQTT and LED signalling continue without a hardware fault or abort. The condition is reported in the log, not in `device/state`.
 
 ## Usage
 
@@ -88,7 +88,7 @@ arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" .; echo
 mv secrets.h.bak secrets.h
 
 # 2. Credentials present but SSID not broadcasting: logs why, keeps retrying.
-arduino-cli monitor -p COM3 -b 115200
+arduino-cli monitor -p COM3 -c 115200
 # [wifi] status=1   (NO_SSID_AVAIL: AP hidden, powered off, or 5 GHz only)
 
 # 3. Fully wired: the LED blinks and says so.
@@ -101,32 +101,22 @@ mosquitto_pub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" \
   -q 1 -t system/command -m livez
 # device/state online          (retained, qos=1)
 # [mqtt] message system/command qos=1 retain=0 payload=livez
-# [led] playing Morse: .-.
+# [led] queued command Morse: .-.
 ```
 
 Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds and watch the log: `status=1` while the AP is absent, then `[wifi] reconnect attempt=1 wait=2000 ms`, `attempt=2 wait=4000 ms`, and so on, followed by a new IP, a fresh SUBACK and a republished `online` when it returns. The next outage starts again at 2 s. Without the republish, a device that saw one blip would stay silent until someone power-cycled it.
 
 ## Why this shape
 
-**Two words, not a status sentence.** `online` is a fact a rule can compare. Folding Wi-Fi status, MQTT state and log rotation into the state payload would leave every consumer parsing free text to answer a yes/no question. Diagnostics belong on the serial log and in the on-device file log.
+**Morse as the acknowledgement channel.** The board has no display, so the WS2812 carries the reply; the optional buzzer adds the same rhythm by ear. `sos` is the distress pattern, `livez` prints an R for liveness, and an unrecognised payload gets HH rather than silence so a typo still looks like a reply. The state topic stays a single comparable word (`online`), with diagnostics on the serial and file logs.
 
-**A retained state, not a retained command.** Replaying `sos` to a device that reconnects would blink it for nobody. The retained value is the presence bit, which is readable at any time without a round trip.
+**An active buzzer, muted on faults.** Morse encodes dots and dashes in duration, not pitch, so a fixed-tone active device needs one GPIO and no PWM. Driving it from `show()` keeps sound and light in step; latched faults bypass the sound path so a fault is visible without a perpetual alarm. `BUZZER_ACTIVE_HIGH` records the polarity (`+` on 3V3, `-` on GPIO4 means LOW sounds).
 
-**Morse as the acknowledgement channel.** The board has no display. The WS2812 is already there, so a command can be confirmed at a glance; the optional active buzzer adds the same confirmation by ear for someone not looking at the board. `sos` is the obvious distress pattern; `livez` is a liveness check that prints an R — distinct enough from SOS to tell the two apart without counting dots. An unrecognised payload gets HH ("copy that, unrecognised") instead of silence, so a typo still produces a visible and audible reply rather than looking like a dead device.
+**Compile with `PSRAM=opi`.** The ESP32 core defaults to `PSRAM=disabled`; leaving it makes `psramFound()` false at boot, latching the solid-red hardware fault that masks every Morse pattern.
 
-**An active buzzer, muted on faults.** An active buzzer needs only one GPIO and a single `digitalWrite` per edge; a passive one would require a PWM channel and a continuous square wave for the same Morse rhythm. Since Morse encodes dots and dashes in duration, not pitch, the fixed tone is sufficient. The buzzer is driven from `show()`, so it cannot drift out of step with the LED; latched faults bypass the sound path entirely, keeping a fault state visible without a perpetual alarm. `BUZZER_ACTIVE_HIGH` records the wiring polarity: `+` on 3V3 and `-` on GPIO4 means the pin sinks current and LOW sounds.
+**Bounded logs, FIFO eviction.** Serial output mirrors to LittleFS in 8 KB numbered files, 8 files maximum (64 KB cap), oldest deleted first. A mutex protects rotation because MQTT callbacks and the main loop run on different cores.
 
-**Native USB CDC, not hardware Serial.** On this board `Serial` maps to the USB Serial/JTAG peripheral only when `CDCOnBoot=cdc` is set. Without it the ROM bootloader talks but the sketch is silent, which looks exactly like a bricked board.
-
-**Compile with `PSRAM=opi`.** The board has 8 MB OPI PSRAM, but the ESP32 core defaults to `PSRAM=disabled`. Leaving the default makes `psramFound()` return false at boot, which latches the hardware fault and holds the LED solid red — masking every Morse pattern. The check is real: a missing PSRAM is exactly the kind of hardware fault the red state exists to report.
-
-**Bounded logs, FIFO eviction.** Every log line is mirrored to LittleFS in numbered files, 8 KB each, 8 files maximum — a hard cap of 64 KB. When a file fills, a new one opens; when the count would exceed 8, the lowest-numbered (oldest) file is deleted first. A mutex protects the state because MQTT callbacks and the main loop run on different cores. The first rotation implementation pruned before creating the new file and left 9 files (65645 bytes); pruning to `LOG_MAX_FILES - 1` fixed it. The stress test wrote 1200 lines (~150 KB) and ended at `files=8 total=64980`.
-
-**Wi-Fi backoff is local to the retry loop.** The SDK auto-reconnect is disabled so the sketch controls `WiFi.begin()` itself. The first retry waits 2 s and each failed attempt doubles the wait up to 60 s; a successful link tears down the loop and resets the delay. A later outage therefore starts from 2 s again instead of inheriting a long delay from the previous one.
-
-**No last will yet.** A device that loses power leaves a stale retained `online`. For this POC the `livez` command is the liveness check; a production version should set an MQTT last will so the broker publishes `offline` on our behalf.
-
-**Secrets outside the sketch.** `config.h` refuses to compile without `secrets.h`. A working credential in a public repository is a credential that will be used, so the example file contains placeholders only.
+**No last will yet.** A power loss leaves a stale retained `online`. For this POC `livez` is the liveness check; a production build should set an MQTT last will so the broker publishes `offline`.
 
 ## License
 
