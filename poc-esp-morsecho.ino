@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <atomic>
 #include <esp32-hal-psram.h>
 #include <espMqttClient.h>
 
@@ -12,8 +13,11 @@
 // entry point and the library resumes the task itself. Priority 1, core 0.
 espMqttClientSecure mqttClient(1, 0);
 
-static bool reconnectMqtt = false;
-static uint32_t lastReconnect = 0;
+// Written by the MQTT task and the esp_event task, read by loop(). Atomics
+// give lock-free, ordered access on this target; `volatile` alone would not
+// prevent the compiler from hoisting a read out of the loop condition.
+static std::atomic<bool> reconnectMqtt{false};
+static std::atomic<uint32_t> lastReconnect{0};
 static char clientId[32] = {0};
 
 // Backoff state belongs to the retry loop only. The Wi-Fi event callback
@@ -113,8 +117,8 @@ static void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason)
   StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
   if (WiFi.isConnected())
   {
-    reconnectMqtt = true;
-    lastReconnect = millis();
+    reconnectMqtt.store(true);
+    lastReconnect.store(millis());
   }
 }
 
@@ -189,13 +193,13 @@ static void onWiFiEvent(WiFiEvent_t event)
   {
   case ARDUINO_EVENT_WIFI_STA_GOT_IP:
     DeviceLog::write("[wifi] connected, IP=%s\n", WiFi.localIP().toString().c_str());
-    reconnectMqtt = true;
-    lastReconnect = 0;
+    reconnectMqtt.store(true);
+    lastReconnect.store(0);
     break;
   case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
     DeviceLog::write("[wifi] disconnected\n");
     StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
-    reconnectMqtt = false;
+    reconnectMqtt.store(false);
     break;
   default:
     break;
@@ -212,12 +216,12 @@ static void connectMqtt()
   if (!mqttClient.connect())
   {
     StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
-    reconnectMqtt = true;
-    lastReconnect = millis();
+    reconnectMqtt.store(true);
+    lastReconnect.store(millis());
   }
   else
   {
-    reconnectMqtt = false;
+    reconnectMqtt.store(false);
   }
 }
 
@@ -288,8 +292,8 @@ void loop()
 
   runWifiRetryLoop();
 
-  if (reconnectMqtt && WiFi.isConnected() &&
-      millis() - lastReconnect > MQTT_RECONNECT_DELAY_MS)
+  if (reconnectMqtt.load() && WiFi.isConnected() &&
+      millis() - lastReconnect.load() > MQTT_RECONNECT_DELAY_MS)
   {
     connectMqtt();
   }
