@@ -70,7 +70,7 @@ The build was last verified against these versions; each was already the newest 
 | `arduino-cli` | 1.6.0 | `arduino-cli version` |
 | `esp32:esp32` core | 4.0.0 | `arduino-cli core install esp32:esp32@4.0.0` |
 | FastLED | 3.10.10 | `arduino-cli lib install FastLED@3.10.10` |
-| espMqttClient | 1.7.3 | `arduino-cli lib install --git-url https://github.com/bertmelis/espMqttClient.git` |
+| espMqttClient | 1.7.3 | `arduino-cli lib install --git-url https://github.com/bertmelis/espMqttClient.git#v1.7.3` |
 | Async TCP | 3.6.1 | dependency of espMqttClient, installed with it |
 
 There is deliberately no `sketch.yaml`. Adding one switches `arduino-cli` into profile mode, and a profile can only resolve libraries from the official index — which does not carry `espMqttClient`, so the build stops with `fatal error: espMqttClient.h: No such file or directory`. Pin the versions above instead.
