@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <atomic>
+#include <cctype>
+#include <cstring>
 #include <esp32-hal-psram.h>
 #include <espMqttClient.h>
 
@@ -27,11 +29,25 @@ static uint16_t wifiRetryCount = 0;
 static uint32_t wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
 static uint32_t wifiLastAttemptMs = 0;
 
+// MQTT retry schedule, owned by the loop task for the same reason. It exists
+// because a broker that is throttling or banning the client id drops every
+// handshake: retrying every few seconds keeps the penalty alive, while a
+// doubling delay lets the ban expire.
+static uint16_t mqttRetryCount = 0;
+static uint32_t mqttRetryDelayMs = MQTT_RETRY_BASE_MS;
+
 // Shared by loop start and stop: a new outage always begins at the base delay.
 static void resetWifiBackoff()
 {
   wifiRetryCount = 0;
   wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
+}
+
+// Called from loop() once a connection is up again, and when Wi-Fi recovers.
+static void resetMqttBackoff()
+{
+  mqttRetryCount = 0;
+  mqttRetryDelayMs = MQTT_RETRY_BASE_MS;
 }
 
 static void startWifiRetryLoop()
@@ -103,17 +119,22 @@ static void onMqttConnect(bool sessionPresent)
   }
 
   uint16_t pubId = mqttClient.publish(TOPIC_STATE, 1, true, "online");
-  StatusLed::signalSent();
   DeviceLog::defer("[mqtt] publish %s qos=1 retain=1 packetId=%u\n", TOPIC_STATE, pubId);
   if (pubId == 0)
   {
     StatusLed::setFault(StatusLed::FAULT_BUSINESS, true);
   }
+  else
+  {
+    // AR means "sent", so it only fires once the outbox accepted the packet.
+    StatusLed::signalSent();
+  }
 }
 
 static void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason)
 {
-  DeviceLog::defer("[mqtt] disconnected, reason=%u\n", static_cast<uint8_t>(reason));
+  DeviceLog::defer("[mqtt] disconnected, reason=%s\n",
+                   espMqttClientTypes::disconnectReasonToString(reason));
   StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
   if (WiFi.isConnected())
   {
@@ -129,34 +150,56 @@ static void onMqttMessage(const espMqttClientTypes::MessageProperties &propertie
                           size_t index,
                           size_t total)
 {
-  static String command;
+  // Accumulate into a fixed buffer instead of a String: this runs on the MQTT
+  // task and a heap allocation per fragment would fragment RAM over a long
+  // uptime. Over-long payloads are truncated and answered with HH.
+  static constexpr size_t COMMAND_MAX_LEN = 64;
+  static char command[COMMAND_MAX_LEN + 1] = {0};
+  static size_t commandLen = 0;
 
   if (index == 0)
   {
-    command = "";
+    commandLen = 0;
   }
-  for (size_t i = 0; i < len; ++i)
+  for (size_t i = 0; i < len && commandLen < COMMAND_MAX_LEN; ++i)
   {
-    command += static_cast<char>(payload[i]);
+    command[commandLen++] = static_cast<char>(payload[i]);
   }
+  command[commandLen] = '\0';
   if (index + len < total)
   {
     return;
   }
 
-  command.trim();
+  // Trim leading and trailing whitespace in place; publishers commonly append
+  // a newline, and "sos\n" must still match.
+  size_t cmdLen = strlen(command);
+  while (cmdLen > 0 && isspace(static_cast<unsigned char>(command[cmdLen - 1])))
+  {
+    command[--cmdLen] = '\0';
+  }
+  size_t start = 0;
+  while (command[start] != '\0' && isspace(static_cast<unsigned char>(command[start])))
+  {
+    ++start;
+  }
+  if (start != 0)
+  {
+    memmove(command, command + start, cmdLen - start + 1);
+  }
+
   DeviceLog::defer("[mqtt] message %s qos=%u retain=%d payload=%s\n",
-                 topic, properties.qos, properties.retain ? 1 : 0, command.c_str());
+                 topic, properties.qos, properties.retain ? 1 : 0, command);
   StatusLed::signalReceived();
 
   if (strcmp(topic, TOPIC_COMMAND) == 0)
   {
-    if (command == "sos")
+    if (strcmp(command, "sos") == 0)
     {
       StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
       StatusLed::playMorse(StatusLed::COLOUR_SOS, StatusLed::MORSE_SOS);
     }
-    else if (command == "livez")
+    else if (strcmp(command, "livez") == 0)
     {
       StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
       StatusLed::playMorse(StatusLed::COLOUR_LIVEZ, StatusLed::MORSE_R);
@@ -212,7 +255,9 @@ static void connectMqtt()
   {
     return;
   }
-  DeviceLog::write("[mqtt] connecting...\n");
+  DeviceLog::write("[mqtt] connecting (attempt %u, interval %lu ms)...\n",
+                   static_cast<unsigned>(mqttRetryCount + 1),
+                   static_cast<unsigned long>(mqttRetryDelayMs));
   if (!mqttClient.connect())
   {
     StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
@@ -223,6 +268,12 @@ static void connectMqtt()
   {
     reconnectMqtt.store(false);
   }
+  // Advance on every attempt rather than on every observed failure: a broker
+  // that is throttling the client id completes the handshake and drops it a
+  // moment later, which looks like success to connect().
+  ++mqttRetryCount;
+  const uint32_t doubled = mqttRetryDelayMs * 2;
+  mqttRetryDelayMs = doubled > MQTT_RETRY_MAX_MS ? MQTT_RETRY_MAX_MS : doubled;
 }
 
 void setup()
@@ -254,6 +305,11 @@ void setup()
   // The retry loop below owns reconnection so the backoff state stays local
   // and deterministic; the SDK auto-reconnect would bypass it.
   WiFi.setAutoReconnect(false);
+  // Modem sleep would hold back inbound packets by up to ~300 ms on the
+  // command path; see WIFI_POWER_SAVE in config.h. The driver stores the
+  // setting now and applies it when the STA interface starts.
+  WiFi.setSleep(WIFI_POWER_SAVE != 0);
+  DeviceLog::write("[boot] wifi power save=%d\n", WiFi.getSleep() ? 1 : 0);
   WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -286,6 +342,8 @@ void loop()
     if (wifiStatus == WL_CONNECTED)
     {
       stopWifiRetryLoop();
+      // A fresh link deserves a fresh MQTT schedule.
+      resetMqttBackoff();
     }
     else if (lastWifiStatus == WL_CONNECTED)
     {
@@ -296,8 +354,14 @@ void loop()
 
   runWifiRetryLoop();
 
+  // A live connection restores the short interval for whatever comes next.
+  if (mqttRetryCount != 0 && mqttClient.connected())
+  {
+    resetMqttBackoff();
+  }
+
   if (reconnectMqtt.load() && WiFi.isConnected() &&
-      millis() - lastReconnect.load() > MQTT_RECONNECT_DELAY_MS)
+      millis() - lastReconnect.load() >= mqttRetryDelayMs)
   {
     connectMqtt();
   }

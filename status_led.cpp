@@ -58,6 +58,10 @@ namespace StatusLed
   static uint32_t droppedJobs = 0;
 
   static uint8_t activeFaults = FAULT_NONE;
+  // A latch asks for a queue reset instead of performing one: `phase`, `cursor`
+  // and `phaseStart` belong to the loop task, and writing them from an MQTT
+  // callback would be a data race with update().
+  static bool queueResetPending = false;
 
   // Playback cursor is touched only by update() running on the main loop.
   static const char *cursor = nullptr;
@@ -105,7 +109,9 @@ namespace StatusLed
 
   // Advance the cursor to the next element and switch the LED on. A space in
   // the code extends the preceding element gap to three units (letter gap).
-  static void startNextElement()
+  // startAt carries the schedule forward: using millis() here would add one
+  // loop tick of drift to every element, which is audible on a long pattern.
+  static void startNextElement(uint32_t startAt)
   {
     while (*cursor == ' ')
     {
@@ -144,7 +150,7 @@ namespace StatusLed
     }
 
     phase = Phase::On;
-    phaseStart = millis();
+    phaseStart = startAt;
     show(jobColour);
   }
 
@@ -170,7 +176,10 @@ namespace StatusLed
     stateMutex = xSemaphoreCreateMutex();
     const bool ok = stateMutex != nullptr;
 
-    show(CRGB::Black);
+    // Latch a known-off frame. The strip keeps whatever it held at power-on and
+    // show() would skip black because lastColour already starts black.
+    FastLED.clear(true);
+    lastColour = CRGB::Black;
     // Boot self-test: three white blinks (and matching short beeps when a
     // buzzer is fitted) prove the output paths without MQTT. The buzzer is
     // not muted during this test.
@@ -248,11 +257,11 @@ namespace StatusLed
     }
     // Only latching a fault clears pending patterns. Clearing a fault must
     // not drop traffic signals queued by the recovery path (e.g. the state
-    // publish in onMqttConnect).
+    // publish in onMqttConnect). The reset itself is deferred to update(),
+    // which owns the playback cursor.
     if (active)
     {
-      queueHead = queueTail = 0;
-      phase = Phase::Idle;
+      queueResetPending = true;
     }
     const bool changed = active != wasActive;
     xSemaphoreGive(stateMutex);
@@ -267,11 +276,35 @@ namespace StatusLed
   void update()
   {
     uint8_t fault = FAULT_NONE;
+    bool resetPending = false;
+    FlashJob job{CRGB::Black, nullptr};
+
     if (stateMutex != nullptr)
     {
-      xSemaphoreTake(stateMutex, 0);
+      // Blocking take. Callbacks hold this mutex for a few instructions, and a
+      // timed take could fail and let a traffic colour render over a fault.
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
       fault = activeFaults;
+      resetPending = queueResetPending;
+      queueResetPending = false;
+      if (resetPending)
+      {
+        queueHead = queueTail = 0;
+      }
+      if (fault == FAULT_NONE && phase == Phase::Idle && queueHead != queueTail)
+      {
+        job = queue[queueHead];
+        queueHead = (queueHead + 1) % QUEUE_SIZE;
+      }
       xSemaphoreGive(stateMutex);
+    }
+
+    // Applying the reset here, on the task that owns the cursor, keeps the
+    // playback state single-threaded.
+    if (resetPending)
+    {
+      phase = Phase::Idle;
+      cursor = nullptr;
     }
 
     // Solid fault colours are silent. Set this before any show() call so the
@@ -297,17 +330,6 @@ namespace StatusLed
 
     if (phase == Phase::Idle)
     {
-      FlashJob job{CRGB::Black, nullptr};
-      if (stateMutex != nullptr)
-      {
-        xSemaphoreTake(stateMutex, 0);
-        if (queueHead != queueTail)
-        {
-          job = queue[queueHead];
-          queueHead = (queueHead + 1) % QUEUE_SIZE;
-        }
-        xSemaphoreGive(stateMutex);
-      }
       if (job.code == nullptr)
       {
         show(CRGB::Black);
@@ -315,7 +337,7 @@ namespace StatusLed
       }
       jobColour = job.colour;
       cursor = job.code;
-      startNextElement();
+      startNextElement(millis());
       return;
     }
 
@@ -324,7 +346,7 @@ namespace StatusLed
     {
       show(CRGB::Black);
       phase = Phase::Off;
-      phaseStart = now;
+      phaseStart += onMs;
     }
     else if (phase == Phase::Off && now - phaseStart >= offMs)
     {
@@ -334,7 +356,7 @@ namespace StatusLed
       }
       else
       {
-        startNextElement();
+        startNextElement(phaseStart + offMs);
       }
     }
   }

@@ -24,8 +24,17 @@
 #define WIFI_RETRY_BASE_MS 2000
 #define WIFI_RETRY_MAX_MS 60000
 
-// Minimum interval between MQTT connection attempts while Wi-Fi is up.
-#define MQTT_RECONNECT_DELAY_MS 5000
+// MQTT reconnect backoff. Mirrors the Wi-Fi policy: the first retry waits
+// MQTT_RETRY_BASE_MS and the wait doubles after every attempt, capped at
+// MQTT_RETRY_MAX_MS. A flat interval hammers a broker that is throttling the
+// client id and keeps the penalty alive.
+#define MQTT_RETRY_BASE_MS 2000
+#define MQTT_RETRY_MAX_MS 60000
+
+// Wi-Fi modem sleep. Disabled by default because it adds up to ~300 ms of
+// latency to inbound packets, which is visible on a command round trip. Set to
+// 1 on a battery-powered build to trade responsiveness for about 20-30 mA.
+#define WIFI_POWER_SAVE 0
 
 // Topics
 #define TOPIC_STATE "device/state"
