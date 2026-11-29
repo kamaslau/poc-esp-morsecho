@@ -109,12 +109,23 @@ namespace DeviceLog
     prune(LOG_MAX_FILES - 1);
   }
 
+  // Callbacks run on the MQTT and esp_event tasks and must never block on
+  // file IO. They format into a bounded ring; flush() on the loop task emits
+  // the lines through write(). A separate mutex keeps the ring independent
+  // of the LittleFS mutex so a slow file write cannot hold up a callback.
+  static constexpr size_t DEFER_CAPACITY = 16;
+  static char deferSlots[DEFER_CAPACITY][256];
+  static size_t deferHead = 0;
+  static size_t deferTail = 0;
+  static SemaphoreHandle_t deferMutex = nullptr;
+
   bool begin()
   {
+    deferMutex = xSemaphoreCreateMutex();
     logMutex = xSemaphoreCreateMutex();
-    if (logMutex == nullptr)
+    if (deferMutex == nullptr || logMutex == nullptr)
     {
-      Serial.println("[log] mutex allocation failed; file logging disabled");
+      Serial.println("[log] mutex allocation failed; logging disabled");
       return false;
     }
 
@@ -196,5 +207,47 @@ namespace DeviceLog
       currentSize += static_cast<size_t>(len);
     }
     xSemaphoreGive(logMutex);
+  }
+
+  void defer(const char *fmt, ...)
+  {
+    if (deferMutex == nullptr)
+    {
+      return;
+    }
+    xSemaphoreTake(deferMutex, portMAX_DELAY);
+    const size_t next = (deferTail + 1) % DEFER_CAPACITY;
+    if (next != deferHead)
+    {
+      va_list args;
+      va_start(args, fmt);
+      vsnprintf(deferSlots[deferTail], sizeof(deferSlots[deferTail]), fmt, args);
+      va_end(args);
+      deferTail = next;
+    }
+    xSemaphoreGive(deferMutex);
+  }
+
+  void flush()
+  {
+    if (deferMutex == nullptr)
+    {
+      return;
+    }
+    for (;;)
+    {
+      char line[256];
+      xSemaphoreTake(deferMutex, portMAX_DELAY);
+      if (deferHead == deferTail)
+      {
+        xSemaphoreGive(deferMutex);
+        return;
+      }
+      strncpy(line, deferSlots[deferHead], sizeof(line) - 1);
+      line[sizeof(line) - 1] = '\0';
+      deferHead = (deferHead + 1) % DEFER_CAPACITY;
+      xSemaphoreGive(deferMutex);
+      write("%s", line);
+    }
   }
 }

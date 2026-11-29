@@ -13,5 +13,13 @@ namespace DeviceLog
   bool begin();
 
   // Write one formatted line to Serial and to the current log file.
+  // Only call from the Arduino loop task: this performs LittleFS IO.
   void write(const char *fmt, ...);
+
+  // Queue a formatted line from a callback task without touching LittleFS.
+  // The line is emitted by a later flush() call on the loop task.
+  void defer(const char *fmt, ...);
+
+  // Drain all queued lines. Call once per loop iteration.
+  void flush();
 }

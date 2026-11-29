@@ -87,7 +87,7 @@ static void runWifiRetryLoop()
 
 static void onMqttConnect(bool sessionPresent)
 {
-  DeviceLog::write("[mqtt] connected, sessionPresent=%d\n", sessionPresent ? 1 : 0);
+  DeviceLog::defer("[mqtt] connected, sessionPresent=%d\n", sessionPresent ? 1 : 0);
   StatusLed::setFault(StatusLed::FAULT_NETWORK, false);
   // This connection retries the subscribe and publish below, so a business
   // fault from an earlier attempt is stale the moment this one starts. Clearing
@@ -96,7 +96,7 @@ static void onMqttConnect(bool sessionPresent)
   StatusLed::setFault(StatusLed::FAULT_BUSINESS, false);
 
   uint16_t subId = mqttClient.subscribe(TOPIC_COMMAND, 1);
-  DeviceLog::write("[mqtt] subscribe %s qos=1 packetId=%u\n", TOPIC_COMMAND, subId);
+  DeviceLog::defer("[mqtt] subscribe %s qos=1 packetId=%u\n", TOPIC_COMMAND, subId);
   if (subId == 0)
   {
     StatusLed::setFault(StatusLed::FAULT_BUSINESS, true);
@@ -104,7 +104,7 @@ static void onMqttConnect(bool sessionPresent)
 
   uint16_t pubId = mqttClient.publish(TOPIC_STATE, 1, true, "online");
   StatusLed::signalSent();
-  DeviceLog::write("[mqtt] publish %s qos=1 retain=1 packetId=%u\n", TOPIC_STATE, pubId);
+  DeviceLog::defer("[mqtt] publish %s qos=1 retain=1 packetId=%u\n", TOPIC_STATE, pubId);
   if (pubId == 0)
   {
     StatusLed::setFault(StatusLed::FAULT_BUSINESS, true);
@@ -113,7 +113,7 @@ static void onMqttConnect(bool sessionPresent)
 
 static void onMqttDisconnect(espMqttClientTypes::DisconnectReason reason)
 {
-  DeviceLog::write("[mqtt] disconnected, reason=%u\n", static_cast<uint8_t>(reason));
+  DeviceLog::defer("[mqtt] disconnected, reason=%u\n", static_cast<uint8_t>(reason));
   StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
   if (WiFi.isConnected())
   {
@@ -145,8 +145,8 @@ static void onMqttMessage(const espMqttClientTypes::MessageProperties &propertie
   }
 
   command.trim();
-  DeviceLog::write("[mqtt] message %s qos=%u retain=%d payload=%s\n",
-                topic, properties.qos, properties.retain ? 1 : 0, command.c_str());
+  DeviceLog::defer("[mqtt] message %s qos=%u retain=%d payload=%s\n",
+                 topic, properties.qos, properties.retain ? 1 : 0, command.c_str());
   StatusLed::signalReceived();
 
   if (strcmp(topic, TOPIC_COMMAND) == 0)
@@ -165,7 +165,7 @@ static void onMqttMessage(const espMqttClientTypes::MessageProperties &propertie
     {
       // Unknown payloads get a visible acknowledgement, not a fault: the
       // blue R signal must remain visible for every incoming message.
-      DeviceLog::write("[mqtt] unknown command, replying HH\n");
+      DeviceLog::defer("[mqtt] unknown command, replying HH\n");
       StatusLed::playMorse(StatusLed::COLOUR_UNKNOWN, StatusLed::MORSE_HH);
     }
   }
@@ -173,7 +173,7 @@ static void onMqttMessage(const espMqttClientTypes::MessageProperties &propertie
 
 static void onMqttPublish(uint16_t packetId)
 {
-  DeviceLog::write("[mqtt] publish acknowledged, packetId=%u\n", packetId);
+  DeviceLog::defer("[mqtt] publish acknowledged, packetId=%u\n", packetId);
 }
 
 static void onMqttSubscribe(uint16_t packetId,
@@ -182,8 +182,8 @@ static void onMqttSubscribe(uint16_t packetId,
 {
   for (size_t i = 0; i < len; ++i)
   {
-    DeviceLog::write("[mqtt] subscribe ack packetId=%u qos=%d\n",
-                  packetId, static_cast<int>(codes[i]));
+    DeviceLog::defer("[mqtt] subscribe ack packetId=%u qos=%d\n",
+                   packetId, static_cast<int>(codes[i]));
   }
 }
 
@@ -192,12 +192,12 @@ static void onWiFiEvent(WiFiEvent_t event)
   switch (event)
   {
   case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-    DeviceLog::write("[wifi] connected, IP=%s\n", WiFi.localIP().toString().c_str());
+    DeviceLog::defer("[wifi] connected, IP=%s\n", WiFi.localIP().toString().c_str());
     reconnectMqtt.store(true);
     lastReconnect.store(0);
     break;
   case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-    DeviceLog::write("[wifi] disconnected\n");
+    DeviceLog::defer("[wifi] disconnected\n");
     StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
     reconnectMqtt.store(false);
     break;
@@ -273,6 +273,10 @@ void setup()
 
 void loop()
 {
+  // Emit lines queued by the MQTT and Wi-Fi event tasks on this task, which
+  // is the only one that may block on LittleFS.
+  DeviceLog::flush();
+
   static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
   wl_status_t wifiStatus = WiFi.status();
   if (wifiStatus != lastWifiStatus)

@@ -207,19 +207,19 @@ namespace StatusLed
 
   void signalSent()
   {
-    DeviceLog::write("[led] queued blue AR (sent)\n");
+    DeviceLog::defer("[led] queued blue AR (sent)\n");
     enqueue(COLOUR_TRAFFIC, MORSE_AR);
   }
 
   void signalReceived()
   {
-    DeviceLog::write("[led] queued blue R (received)\n");
+    DeviceLog::defer("[led] queued blue R (received)\n");
     enqueue(COLOUR_TRAFFIC, MORSE_R);
   }
 
   void playMorse(CRGB colour, const char *code)
   {
-    DeviceLog::write("[led] queued command Morse: %s\n", code);
+    DeviceLog::defer("[led] queued command Morse: %s\n", code);
     enqueue(colour, code);
   }
 
@@ -252,7 +252,7 @@ namespace StatusLed
 
     if (changed)
     {
-      DeviceLog::write("[led] fault %s %s\n", faultName(fault),
+      DeviceLog::defer("[led] fault %s %s\n", faultName(fault),
                        active ? "latched" : "cleared");
     }
   }
