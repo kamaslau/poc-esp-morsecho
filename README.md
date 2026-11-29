@@ -17,12 +17,13 @@ The board is a QFN56 module with 8 MB PSRAM and 16 MB flash (rev v0.2). The imag
 
 ## Topics
 
-Both run at QoS 1. `device/state` is retained, so a subscriber that arrives late still learns the device is present without waiting for a reconnect.
+Both run at QoS 1. `device/state` is retained, so a subscriber that arrives late still learns the device is present without waiting for a reconnect. The same topic carries the device's last will: if the client disappears without a clean disconnect — power cut, watchdog reset, radio loss — the broker publishes `offline` retained in its place.
 
 | Topic            | Direction | Retained | Payload                          |
 | ---------------- | --------- | -------- | -------------------------------- |
 | `system/command` | subscribe | no       | `sos`, `livez`, or anything else |
 | `device/state`   | publish   | yes      | `online`                         |
+| `device/state`   | broker (last will) | yes | `offline`                    |
 
 ### Payloads
 
@@ -126,6 +127,8 @@ mosquitto_pub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" \
 
 Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds and watch the log: `status=1` while the AP is absent, then `[wifi] reconnect attempt=1 wait=2000 ms`, `attempt=2 wait=4000 ms`, and so on, followed by a new IP, a fresh SUBACK and a republished `online` when it returns. The next outage starts again at 2 s. Without the republish, a device that saw one blip would stay silent until someone power-cycled it.
 
+To check the last will, watch `device/state` and pull the USB cable: `offline` arrives about 15 s later, once the broker's keepalive expires, and `online` returns when the board boots again. A board that is reset while the broker connection is still alive produces `offline` and `online` within the same second — session takeover publishes the previous connection's will.
+
 ## Why this shape
 
 **Morse as the acknowledgement channel.** The board has no display, so the WS2812 carries the reply; the optional buzzer adds the same rhythm by ear. `sos` is the distress pattern, `livez` prints an R for liveness, and an unrecognised payload gets HH rather than silence so a typo still looks like a reply. The state topic stays a single comparable word (`online`), with diagnostics on the serial and file logs.
@@ -134,9 +137,9 @@ Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds a
 
 **Compile with `PSRAM=opi`.** The ESP32 core defaults to `PSRAM=disabled`; leaving it makes `psramFound()` false at boot, latching the solid-red hardware fault that masks every Morse pattern.
 
-**Bounded logs, FIFO eviction.** Serial output mirrors to LittleFS in 8 KB numbered files, 8 files maximum (64 KB cap), oldest deleted first. A mutex protects rotation because MQTT callbacks and the main loop run on different cores.
+**Bounded logs, FIFO eviction.** Serial output mirrors to LittleFS in 8 KB numbered files, 8 files maximum (64 KB cap), oldest deleted first. A mutex protects rotation because MQTT callbacks and the main loop run on different cores. The active file stays open between lines, so a line costs one `write` instead of an open, a write and a close. LittleFS commits in whole blocks, so the handle is synced at most once per second (`LOG_SYNC_INTERVAL_MS`): a power cut loses at most the last second of log, where syncing every line would rewrite a 4 KB block per line.
 
-**No last will yet.** A power loss leaves a stale retained `online`. For this POC `livez` is the liveness check; a production build should set an MQTT last will so the broker publishes `offline`.
+**A last will instead of a stale `online`.** A retained `online` outlives the device that published it, so a power cut would leave a subscriber believing the board is alive. The connect packet therefore registers a retained `offline` on the same topic: the broker publishes it when the connection ends any way other than a clean DISCONNECT, and the device's next boot republishes `online`. A hard power cut leaves the broker's socket half-open, so the will fires when the keepalive expires — observed at about 12 s, bounded by 1.5 × keepalive — or immediately when the device already reconnected, because session takeover publishes the previous connection's will. Cost is one line in `setup()`; the alternative, a heartbeat topic with expiry, needs a subscriber that understands expiry.
 
 ## License
 

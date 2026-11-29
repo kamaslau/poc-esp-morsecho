@@ -2,6 +2,8 @@
 
 #include <LittleFS.h>
 
+#include <atomic>
+
 #include "config.h"
 
 namespace DeviceLog
@@ -15,6 +17,13 @@ namespace DeviceLog
   static uint32_t currentId = 0;
   static size_t currentSize = 0;
   static bool ready = false;
+  // The active log file stays open between lines: open/close per line costs a
+  // directory lookup, a create-or-open and a close for every line written.
+  static File current;
+  static uint32_t lastSyncMs = 0;
+  // Set under logMutex by write(), polled without it by syncIfDue(); atomic so
+  // the poll never reads a torn value and the loop can skip the lock entirely.
+  static std::atomic<bool> unsynced{false};
   // MQTT callbacks and the Arduino loop run on different cores; serialise
   // access to the rotation state and to LittleFS.
   static SemaphoreHandle_t logMutex = nullptr;
@@ -23,11 +32,11 @@ namespace DeviceLog
   // (for example after an unexpected reset) before pruning it.
   static constexpr size_t LOG_LIST_CAPACITY = LOG_MAX_FILES + 4;
 
-  static String fileName(uint32_t id)
+  // Fixed buffer instead of a String: this runs on the loop task while the
+  // log mutex is held, and rotation must not allocate.
+  static void fileName(uint32_t id, char *out, size_t len)
   {
-    char name[32];
-    snprintf(name, sizeof(name), "/log_%06u.txt", id);
-    return String(name);
+    snprintf(out, len, "/log_%06u.txt", id);
   }
 
   // Collect existing log files in ascending id order.
@@ -80,6 +89,7 @@ namespace DeviceLog
   // files accumulated (for example after an unexpected reset).
   static void prune(size_t maxFiles)
   {
+    char name[32];
     for (;;)
     {
       LogFile files[LOG_LIST_CAPACITY];
@@ -91,7 +101,8 @@ namespace DeviceLog
       bool removed = false;
       for (size_t i = 0; i < n - maxFiles; ++i)
       {
-        removed |= LittleFS.remove(fileName(files[i].id));
+        fileName(files[i].id, name, sizeof(name));
+        removed |= LittleFS.remove(name);
       }
       // Avoid spinning forever if the filesystem refuses to delete.
       if (!removed)
@@ -101,8 +112,69 @@ namespace DeviceLog
     }
   }
 
+  // Commit and release the open handle. Called before a rotation so the
+  // directory entry is complete before the next file is created.
+  static void closeCurrent()
+  {
+    if (current)
+    {
+      current.flush();
+      current.close();
+    }
+    unsynced.store(false, std::memory_order_relaxed);
+  }
+
+  // Lazy open: a failed open is retried on the next line rather than disabling
+  // file logging for the rest of the uptime.
+  static bool ensureOpen()
+  {
+    if (current)
+    {
+      return true;
+    }
+    char name[32];
+    fileName(currentId, name, sizeof(name));
+    current = LittleFS.open(name, "a");
+    if (!current)
+    {
+      Serial.printf("[log] open %s failed; retrying on next line\n", name);
+      return false;
+    }
+    return true;
+  }
+
+  // LittleFS buffers writes in a cache page; without a sync the newest lines
+  // can vanish when power is cut. Syncing per line would commit a flash page
+  // per line, so commit at most once per LOG_SYNC_INTERVAL_MS: exposure is
+  // bounded by one interval of log traffic, and an idle device syncs its last
+  // line within that interval because flush() runs on every loop tick.
+  static void syncIfDue()
+  {
+    if (!ready || !unsynced.load(std::memory_order_relaxed))
+    {
+      return;
+    }
+    if (millis() - lastSyncMs < LOG_SYNC_INTERVAL_MS)
+    {
+      return;
+    }
+    // Non-blocking: a write is always short, and the next tick retries.
+    if (xSemaphoreTake(logMutex, 0) != pdTRUE)
+    {
+      return;
+    }
+    if (current)
+    {
+      current.flush();
+    }
+    lastSyncMs = millis();
+    unsynced.store(false, std::memory_order_relaxed);
+    xSemaphoreGive(logMutex);
+  }
+
   static void rotate()
   {
+    closeCurrent();
     ++currentId;
     currentSize = 0;
     // A new file is about to be created, so leave room for it.
@@ -166,8 +238,11 @@ namespace DeviceLog
     }
 
     ready = true;
-    Serial.printf("[log] ready, files=%u cap=%u fileMax=%u bytes\n",
-                  static_cast<unsigned>(n), LOG_MAX_FILES, LOG_FILE_MAX_BYTES);
+    lastSyncMs = millis();
+    const bool opened = ensureOpen();
+    Serial.printf("[log] ready, files=%u cap=%u fileMax=%u open=%d\n",
+                  static_cast<unsigned>(n), LOG_MAX_FILES, LOG_FILE_MAX_BYTES,
+                  opened ? 1 : 0);
     xSemaphoreGive(logMutex);
     return true;
   }
@@ -200,12 +275,29 @@ namespace DeviceLog
       rotate();
     }
 
-    File file = LittleFS.open(fileName(currentId), "a");
-    if (file)
+    if (ensureOpen())
     {
-      file.write(reinterpret_cast<const uint8_t *>(buffer), len);
-      file.close();
-      currentSize += static_cast<size_t>(len);
+      const size_t written =
+          current.write(reinterpret_cast<const uint8_t *>(buffer), len);
+      currentSize += written;
+      if (written == static_cast<size_t>(len))
+      {
+        unsynced.store(true, std::memory_order_relaxed);
+        if (millis() - lastSyncMs >= LOG_SYNC_INTERVAL_MS)
+        {
+          current.flush();
+          lastSyncMs = millis();
+          unsynced.store(false, std::memory_order_relaxed);
+        }
+      }
+      else
+      {
+        // A short write means the handle or the filesystem is unhappy. Drop it
+        // so the next line reopens from scratch instead of appending to a
+        // broken stream.
+        Serial.println("[log] short write; reopening log file");
+        closeCurrent();
+      }
     }
     xSemaphoreGive(logMutex);
   }
@@ -235,31 +327,34 @@ namespace DeviceLog
 
   void flush()
   {
-    if (deferMutex == nullptr)
+    if (deferMutex != nullptr)
     {
-      return;
-    }
-    for (;;)
-    {
-      char line[256];
-      xSemaphoreTake(deferMutex, portMAX_DELAY);
-      if (deferHead == deferTail)
+      for (;;)
       {
-        const uint32_t dropped = deferredDropped;
-        deferredDropped = 0;
-        xSemaphoreGive(deferMutex);
-        if (dropped != 0)
+        char line[256];
+        xSemaphoreTake(deferMutex, portMAX_DELAY);
+        if (deferHead == deferTail)
         {
-          write("[log] deferred queue full, dropped=%u line(s)\n",
-                static_cast<unsigned>(dropped));
+          const uint32_t dropped = deferredDropped;
+          deferredDropped = 0;
+          xSemaphoreGive(deferMutex);
+          if (dropped != 0)
+          {
+            write("[log] deferred queue full, dropped=%u line(s)\n",
+                  static_cast<unsigned>(dropped));
+          }
+          break;
         }
-        return;
+        strncpy(line, deferSlots[deferHead], sizeof(line) - 1);
+        line[sizeof(line) - 1] = '\0';
+        deferHead = (deferHead + 1) % DEFER_CAPACITY;
+        xSemaphoreGive(deferMutex);
+        write("%s", line);
       }
-      strncpy(line, deferSlots[deferHead], sizeof(line) - 1);
-      line[sizeof(line) - 1] = '\0';
-      deferHead = (deferHead + 1) % DEFER_CAPACITY;
-      xSemaphoreGive(deferMutex);
-      write("%s", line);
     }
+
+    // The file handle is committed from here rather than from a timer task, so
+    // the last line survives a power cut even when nothing else is logged.
+    syncIfDue();
   }
 }

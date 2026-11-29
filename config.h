@@ -40,6 +40,14 @@
 #define TOPIC_STATE "device/state"
 #define TOPIC_COMMAND "system/command"
 
+// Values carried on TOPIC_STATE. Both are published retained at QoS 1:
+// `online` by the device on every successful connect, `offline` by the broker
+// as the last will when the client drops without sending DISCONNECT (power
+// cut, watchdog reset, radio loss). Because the will is retained it overwrites
+// the stale `online` instead of leaving it behind for the next reader.
+#define STATE_ONLINE "online"
+#define STATE_OFFLINE "offline"
+
 // Onboard RGB LED: WS2812 on GPIO48, driven through RMT.
 #define LED_PIN 48
 #define LED_COUNT 1
@@ -76,5 +84,11 @@
 // Hard cap = 8192 * 8 = 65536 bytes (64 KB).
 #define LOG_FILE_MAX_BYTES 8192
 #define LOG_MAX_FILES 8
+
+// The current log file stays open between lines. LittleFS keeps writes in a
+// cache page until the file is synced, so the handle is flushed at most once
+// per interval: a crash then loses at most this much of the newest log, while
+// a sync per line would commit a flash page for every line written.
+#define LOG_SYNC_INTERVAL_MS 1000
 
 // MQTT client id is derived from the MAC address at runtime.

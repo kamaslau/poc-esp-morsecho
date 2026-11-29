@@ -118,7 +118,7 @@ static void onMqttConnect(bool sessionPresent)
     StatusLed::setFault(StatusLed::FAULT_BUSINESS, true);
   }
 
-  uint16_t pubId = mqttClient.publish(TOPIC_STATE, 1, true, "online");
+  uint16_t pubId = mqttClient.publish(TOPIC_STATE, 1, true, STATE_ONLINE);
   DeviceLog::defer("[mqtt] publish %s qos=1 retain=1 packetId=%u\n", TOPIC_STATE, pubId);
   if (pubId == 0)
   {
@@ -300,6 +300,7 @@ void setup()
   snprintf(clientId, sizeof(clientId), "esp32s3-%06x",
            static_cast<uint32_t>(chipId & 0xFFFFFF));
   DeviceLog::write("[boot] clientId=%s\n", clientId);
+  DeviceLog::write("[boot] will %s=%s qos=1 retain=1\n", TOPIC_STATE, STATE_OFFLINE);
 
   WiFi.persistent(false);
   // The retry loop below owns reconnection so the backoff state stays local
@@ -318,6 +319,13 @@ void setup()
   mqttClient.setCACert(rootCA);
   mqttClient.setCredentials(MQTT_USER, MQTT_PASS);
   mqttClient.setClientId(clientId);
+  // Last will: the broker holds this message and publishes it, retained, if the
+  // connection ends any way other than a clean DISCONNECT. A power cut, a
+  // watchdog reset or a lost radio therefore replaces the retained `online`
+  // with `offline` instead of leaving a device that looks alive forever.
+  // espMqttClient copies the pointer, not the string, so the literal must
+  // outlive the connection: a string literal does.
+  mqttClient.setWill(TOPIC_STATE, 1, true, STATE_OFFLINE);
   mqttClient.setCleanSession(true);
   mqttClient.setServer(MQTT_HOST, MQTT_PORT);
   mqttClient.onConnect(onMqttConnect);
