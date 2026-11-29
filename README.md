@@ -61,6 +61,20 @@ The buzzer is optional. A one-wire active buzzer has no feedback path, so availa
 
 `WIFI_SSID`, `WIFI_PASSWORD`, `MQTT_HOST`, `MQTT_USER` and `MQTT_PASS` are required. They live in `secrets.h`, which is gitignored. There is no built-in default — a default that works is a credential sitting in a public repository.
 
+### Toolchain
+
+The build was last verified against these versions; each was already the newest stable release upstream.
+
+| Component | Version | Install / check |
+| --- | --- | --- |
+| `arduino-cli` | 1.6.0 | `arduino-cli version` |
+| `esp32:esp32` core | 4.0.0 | `arduino-cli core install esp32:esp32@4.0.0` |
+| FastLED | 3.10.10 | `arduino-cli lib install FastLED@3.10.10` |
+| espMqttClient | 1.7.3 | `arduino-cli lib install --git-url https://github.com/bertmelis/espMqttClient.git` |
+| Async TCP | 3.6.1 | dependency of espMqttClient, installed with it |
+
+There is deliberately no `sketch.yaml`. Adding one switches `arduino-cli` into profile mode, and a profile can only resolve libraries from the official index — which does not carry `espMqttClient`, so the build stops with `fatal error: espMqttClient.h: No such file or directory`. Pin the versions above instead.
+
 ```shell
 cp secrets.example.h secrets.h   # fill in Wi-Fi and MQTT credentials
 # ca_cert.h already contains the DigiCert Global Root G2 CA in PEM form
@@ -72,11 +86,15 @@ The broker is addressed as `host:8883` using plain MQTT over TLS, not WebSocket.
 
 Wi-Fi reconnection is owned by the sketch, not by the SDK auto-reconnect. While the link is down, the retry loop calls `WiFi.begin()` after 2 s, then 4 s, 8 s and so on, capped at 60 s. The delay resets to 2 s when the link returns; it is not carried into the next outage. Each attempt is logged as `[wifi] reconnect attempt=N wait=... ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery.
 
+MQTT reconnect follows the same shape: 2 s after a drop, doubling to 60 s, reset on a successful connection or a fresh Wi-Fi link. A flat interval is not enough here because a broker that is throttling or banning a client id completes the handshake and drops it a moment later — retrying every few seconds keeps the penalty alive, while a doubling delay lets it expire. Attempts log as `[mqtt] connecting (attempt N, interval ... ms)`, and the drop reason is logged by name (`reason=TCP disconnected`) rather than as a number.
+
+Wi-Fi modem sleep is disabled (`WIFI_POWER_SAVE 0`). It would save roughly 20-30 mA but adds up to ~300 ms of latency to inbound packets, which lands directly on the command round trip; the boot log reports the setting as `[boot] wifi power save=0`. The board is mains-powered, so responsiveness wins. Switch the flag to 1 for a battery build.
+
 The MQTT and Wi-Fi callbacks never touch LittleFS: they format lines into a 16-slot deferred queue that `loop()` drains. The Morse queue holds 7 patterns. Both queues are bounded, and overflow is reported once per drain as `[log] deferred queue full, dropped=N line(s)` and `[led] Morse queue full, dropped=N pattern(s)` rather than failing silently.
 
 ### Morse timing
 
-Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. `sos` takes about 5.4 s, `livez` about 1.4 s, `HH` about 3.4 s. Every queued pattern then ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. `sos` flashes red, `livez` green, and the unknown-command `HH` reply stays white; FastLED handles the WS2812 GRB byte order. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command.
+Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. From first flash to the end of its trailing gap, `sos` occupies about 6.2 s, `livez` about 2.4 s, `HH` about 4.4 s. The playback clock advances by the nominal element duration rather than by the loop timestamp, so a 10 ms tick does not accumulate drift across a long pattern. Every queued pattern ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. `sos` flashes red, `livez` green, and the unknown-command `HH` reply stays white; FastLED handles the WS2812 GRB byte order. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command.
 
 ## Verify
 

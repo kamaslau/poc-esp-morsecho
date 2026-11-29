@@ -38,6 +38,8 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 14. **Buzzer unavailability is non-fatal.** A one-wire active buzzer cannot be probed at runtime, so `BUZZER_ENABLED` in `config.h` declares whether the module is fitted. With it set to 0 the audio path is compiled out, `StatusLed::begin()` logs a single `[buzzer] unavailable ... LED-only, continuing` line and the boot self-check reports `buzzer=0`. LED signalling and MQTT continue unchanged: no `FAULT_HARDWARE` latch, no abort. Reporting stays in the serial log, the established diagnostic channel; `device/state` keeps its retained `online` contract.
 
+15. **Hardening pass (toolchain audit, defect sweep, performance).** Toolchain found already at the newest stable releases — `arduino-cli` 1.6.0, `esp32:esp32` 4.0.0, FastLED 3.10.10, espMqttClient 1.7.3 — so the work moved to defects and behaviour. A `sketch.yaml` was written and then removed: profile mode resolves libraries only from the official index, which does not carry espMqttClient, and the build stopped at `fatal error: espMqttClient.h: No such file or directory`. Five defects were fixed. (a) `setFault()` used to write `phase` and `queueHead`/`queueTail` from the MQTT task while `update()` read them on the loop task; a latch now sets `queueResetPending` and `update()` applies it on the owning task. (b) `update()` takes `stateMutex` with `portMAX_DELAY`; a timed take could fail and paint a traffic colour over a latched fault. (c) The command payload moved from a `String` to a 65-byte buffer with an explicit in-place trim, removing a heap allocation per fragment on the MQTT task and an unbounded growth path; over-long payloads truncate and answer HH. (d) The AR "sent" blink now fires only when `publish()` returned a packet id. (e) The Morse clock advances by the nominal element duration (`startNextElement(startAt)`, `phaseStart += onMs`) instead of re-reading `millis()`, so a 10 ms tick no longer adds up to a tick of drift per element. Separately, MQTT reconnect gained the same doubling backoff as Wi-Fi (2 s → 60 s, reset on success or a new link): a client-id takeover left the device in a flat 5 s reconnect loop that the broker answered by dropping every handshake, and the fixed interval kept that penalty alive. Disconnect reasons are now logged by name, Wi-Fi modem sleep is off (`WIFI_POWER_SAVE 0`) and reported as `[boot] wifi power save=0`. Verified on device: 6/6 command paths, both drop counters unchanged at `dropped=33` / `dropped=63`, and recovery from an induced takeover in one attempt.
+
 ## Constraints to read before changing code
 
 | Constraint | Reason |
@@ -53,6 +55,11 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 | Buzzer polarity is `BUZZER_ACTIVE_HIGH 0` | `+` on 3V3, `-` on GPIO4: the pin sinks, so LOW sounds. Flipping it makes the buzzer sound continuously at boot and during faults |
 | Latched faults mute the buzzer | A solid colour is a status, not an alarm; `buzzerMuted` is set in `update()` before any `show()` call |
 | A missing buzzer is not a hardware fault | `BUZZER_ENABLED 0` compiles out the audio path, logs one report and keeps LED/MQTT running; only real self-check failures latch `FAULT_HARDWARE` |
+| Playback state is written only by `update()` | `phase`, `cursor` and `phaseStart` belong to the loop task; a latch sets `queueResetPending` instead of writing them from a callback |
+| `update()` takes `stateMutex` blocking | A timed take can fail under a callback, and the tick would then render a pattern over a latched fault |
+| Command payloads stay in a fixed 65-byte buffer | A `String` on the MQTT task allocates per fragment and can grow without bound; the buffer trims in place and truncates |
+| MQTT retry uses its own backoff | A broker throttling the client id accepts the handshake and drops it a moment later; a flat interval keeps the penalty alive, so the wait doubles 2 s → 60 s |
+| No `sketch.yaml` | Profile mode restricts libraries to the official index, which does not carry espMqttClient; the build loses the header |
 | Only the main loop writes the buzzer pin | `setBuzzer()` is called from `show()` on the loop task; MQTT callbacks stay enqueue-only |
 | MQTT callbacks must not block | They run on the espMqttClient task and only enqueue and log |
 | Latched faults outrank traffic patterns | Recovery traffic such as the republished `online` must still be visible, so clearing a fault keeps the queue |
@@ -63,7 +70,7 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 
 - `poc-esp-morsecho.ino` — setup/loop, MQTT callbacks, command dispatch, Wi-Fi/MQTT reconnect state
 - `status_led.h/.cpp` — WS2812 and buzzer state machine, Morse queue, fault latching and priority
-- `config.h` — non-sensitive settings, `secrets.h` guard, topics, LED/buzzer GPIO, timing, log caps, Wi-Fi backoff
+- `config.h` — non-sensitive settings, `secrets.h` guard, topics, LED/buzzer GPIO, timing, log caps, Wi-Fi and MQTT backoff, `WIFI_POWER_SAVE`
 - `ca_cert.h` — DigiCert Global Root G2 PEM
 - `log.h/.cpp` — serial + LittleFS dual write, FIFO rotation, mutex
 - `secrets.example.h` — credential template; copy to `secrets.h` and fill in
@@ -75,7 +82,7 @@ The repository name follows the same `poc-<hardware>-<capability>` pattern as `k
 cp secrets.example.h secrets.h   # fill in Wi-Fi and MQTT credentials
 arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" .
 arduino-cli upload --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" -p COM3 .
-arduino-cli monitor -p COM3 -b 115200
+arduino-cli monitor -p COM3 -c 115200
 ```
 
 End-to-end criteria: `device/state` is retained QoS 1 `online`; `sos`, `livez` and any unknown payload produce blue R, a 1 s dark gap, then red SOS, green R or white HH, followed by another 1 s gap — with the buzzer sounding on every lit edge and silent in every gap; network fault is solid orange, business fault yellow, hardware fault red, all three completely silent. With the AP absent, logs show `[wifi] reconnect attempt=N wait=... ms` with waits 2000, 4000, 8000 ... capped at 60000, followed by `[wifi] retry loop ended after N attempt(s)` on recovery.
@@ -93,6 +100,18 @@ Known defects and risks that were found but deliberately not fixed. Each entry c
 | 5 | ~~The fault-clear change is not build-verified~~ | `.ino:87-91` | **Resolved 2026-11-29.** Build succeeded at 1143147 bytes flash / 52096 bytes RAM. With the AP up, a temporary boot hook latched `FAULT_BUSINESS`; the log showed `[led] fault business latched` at boot and `[led] fault business cleared` immediately after `[mqtt] connected`. Hook removed, clean firmware rebuilt and reflashed. | None. |
 
 All five issues are now closed; the table is kept as a record of what was found and how each was resolved. The missing last will is not listed here — it is a scope decision, recorded under *Not implemented* below.
+
+## Optimisation backlog
+
+Ranked by expected gain against risk. None of these is required for correctness; each was considered and left undone deliberately.
+
+| Candidate | Expected gain | Why it is not done |
+| --- | --- | --- |
+| Keep the log `File` open instead of open/write/close per line | Removes two filesystem calls per line, worth ~1-2 ms each | At the current rate (a few lines per minute) it buys nothing measurable, and an open handle across a power loss leaves a file that LittleFS must recover. Revisit above roughly 1 line/s |
+| Move the 1.5 s boot self-test off the critical path | Cuts time-to-first-publish by ~1.5 s | `StatusLed::begin()` must create `stateMutex` before the Wi-Fi callback can latch a fault, and the blink loop is the simplest way to prove the LED path. Reordering `WiFi.begin()` ahead of it would let a fault latch find a null mutex |
+| Shorter loop tick (10 ms → 5 ms) | Finer Morse edges | The schedule is now absolute, so a shorter tick buys precision only, at twice the wakeups. 10 ms on a 200 ms unit is 5 % and inaudible |
+| Size the deferred-log ring from measured traffic | Fewer `dropped=63` events under a burst | 16 slots is a guess. The counter now reports every overflow, so the next step is to size it from that data rather than enlarge it blind |
+| Right-size `DEFER_CAPACITY × 256 B` (4 KB static) | Frees RAM | 4 KB is 0.7 % of the 271 KB free; not worth a change without a RAM pressure reason |
 
 ## Not implemented
 
