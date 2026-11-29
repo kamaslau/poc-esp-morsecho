@@ -72,6 +72,8 @@ The broker is addressed as `host:8883` using plain MQTT over TLS, not WebSocket.
 
 Wi-Fi reconnection is owned by the sketch, not by the SDK auto-reconnect. While the link is down, the retry loop calls `WiFi.begin()` after 2 s, then 4 s, 8 s and so on, capped at 60 s. The delay resets to 2 s when the link returns; it is not carried into the next outage. Each attempt is logged as `[wifi] reconnect attempt=N wait=... ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery.
 
+The MQTT and Wi-Fi callbacks never touch LittleFS: they format lines into a 16-slot deferred queue that `loop()` drains. The Morse queue holds 7 patterns. Both queues are bounded, and overflow is reported once per drain as `[log] deferred queue full, dropped=N line(s)` and `[led] Morse queue full, dropped=N pattern(s)` rather than failing silently.
+
 ### Morse timing
 
 Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. `sos` takes about 5.4 s, `livez` about 1.4 s, `HH` about 3.4 s. Every queued pattern then ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. `sos` flashes red, `livez` green, and the unknown-command `HH` reply stays white; FastLED handles the WS2812 GRB byte order. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command.
