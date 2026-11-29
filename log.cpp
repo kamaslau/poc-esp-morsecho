@@ -117,6 +117,7 @@ namespace DeviceLog
   static char deferSlots[DEFER_CAPACITY][256];
   static size_t deferHead = 0;
   static size_t deferTail = 0;
+  static uint32_t deferredDropped = 0;
   static SemaphoreHandle_t deferMutex = nullptr;
 
   bool begin()
@@ -225,6 +226,10 @@ namespace DeviceLog
       va_end(args);
       deferTail = next;
     }
+    else
+    {
+      ++deferredDropped;
+    }
     xSemaphoreGive(deferMutex);
   }
 
@@ -240,7 +245,14 @@ namespace DeviceLog
       xSemaphoreTake(deferMutex, portMAX_DELAY);
       if (deferHead == deferTail)
       {
+        const uint32_t dropped = deferredDropped;
+        deferredDropped = 0;
         xSemaphoreGive(deferMutex);
+        if (dropped != 0)
+        {
+          write("[log] deferred queue full, dropped=%u line(s)\n",
+                static_cast<unsigned>(dropped));
+        }
         return;
       }
       strncpy(line, deferSlots[deferHead], sizeof(line) - 1);

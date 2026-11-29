@@ -53,6 +53,9 @@ namespace StatusLed
   static FlashJob queue[QUEUE_SIZE];
   static size_t queueHead = 0;
   static size_t queueTail = 0;
+  // Written by MQTT callbacks under stateMutex, drained by loop() so the log
+  // line is emitted on the task that owns LittleFS.
+  static uint32_t droppedJobs = 0;
 
   static uint8_t activeFaults = FAULT_NONE;
 
@@ -194,6 +197,10 @@ namespace StatusLed
       queue[queueTail] = FlashJob{colour, code};
       queueTail = next;
     }
+    else
+    {
+      ++droppedJobs;
+    }
     xSemaphoreGive(stateMutex);
   }
 
@@ -330,5 +337,18 @@ namespace StatusLed
         startNextElement();
       }
     }
+  }
+
+  uint32_t takeDroppedJobs()
+  {
+    if (stateMutex == nullptr)
+    {
+      return 0;
+    }
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    const uint32_t dropped = droppedJobs;
+    droppedJobs = 0;
+    xSemaphoreGive(stateMutex);
+    return dropped;
   }
 }

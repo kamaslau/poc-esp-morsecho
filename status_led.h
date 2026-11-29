@@ -52,4 +52,8 @@ namespace StatusLed
 
   // Drive the state machine. Call on every loop iteration.
   void update();
+
+  // Return and reset the count of patterns dropped because the queue was
+  // full. Safe to call from loop(); logging is left to the caller.
+  uint32_t takeDroppedJobs();
 }

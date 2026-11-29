@@ -302,6 +302,13 @@ void loop()
     connectMqtt();
   }
 
+  const uint32_t dropped = StatusLed::takeDroppedJobs();
+  if (dropped != 0)
+  {
+    DeviceLog::write("[led] Morse queue full, dropped=%u pattern(s)\n",
+                     static_cast<unsigned>(dropped));
+  }
+
   StatusLed::update();
   delay(10);
 }
