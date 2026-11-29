@@ -85,7 +85,11 @@ arduino-cli upload --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" -p COM3 
 
 The broker is addressed as `host:8883` using plain MQTT over TLS, not WebSocket. The client verifies the server against the CA in `ca_cert.h` and does not skip verification. Port 8084 is for WebSocket clients and is unused here.
 
-Wi-Fi reconnection is owned by the sketch, not by the SDK auto-reconnect. While the link is down, the retry loop calls `WiFi.begin()` after 2 s, then 4 s, 8 s and so on, capped at 60 s. The delay resets to 2 s when the link returns; it is not carried into the next outage. Each attempt is logged as `[wifi] reconnect attempt=N wait=... ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery.
+After the self-test the sketch waits `BOOT_SETTLE_MS` (5 s) before it touches the radio, logging `[boot] settling 5000 ms before Wi-Fi start`. That window belongs to everything that has to be up first — LittleFS mount, PSRAM check, the LED driver, the SDK's own tasks. Starting the radio from the first instruction races that bring-up: the first association is issued before the driver is ready, never completes, and the log reads like a network failure that did not happen. The credential copy in NVS is erased just before the first `begin()` for the same reason — a stored credential makes the driver start its own connection, and the `connect()` that follows is then ignored as "already connecting".
+
+Wi-Fi status changes are logged by number **and** name, `[wifi] status=6 (disconnected)` or `[wifi] status=1 (no ssid)`, because `status=6` alone reads like a failure when it is one normal step of the boot.
+
+Wi-Fi reconnection is owned by the sketch, not by the SDK auto-reconnect. While the link is down, the retry loop calls `WiFi.begin()` after 2 s, then 4 s, 8 s and so on, capped at 60 s. The delay resets to 2 s when the link returns; it is not carried into the next outage. Each attempt is logged as `[wifi] reconnect attempt=N wait=... ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery. A retry is never issued while an attempt is still open: the attempt closes when the driver reports no SSID, a failed connect or a lost connection, when it links, or after `WIFI_ATTEMPT_TIMEOUT_MS` (6 s) as a fallback. A second `begin()` during an attempt makes the driver abort the first one, which is how a healthy boot used to end up looking like a failure.
 
 MQTT reconnect follows the same shape: 2 s after a drop, doubling to 60 s, reset on a successful connection or a fresh Wi-Fi link. A flat interval is not enough here because a broker that is throttling or banning a client id completes the handshake and drops it a moment later — retrying every few seconds keeps the penalty alive, while a doubling delay lets it expire. Attempts log as `[mqtt] connecting (attempt N, interval ... ms)`, and the drop reason is logged by name (`reason=TCP disconnected`) rather than as a number.
 
@@ -110,7 +114,8 @@ mv secrets.h.bak secrets.h
 
 # 2. Credentials present but SSID not broadcasting: logs why, keeps retrying.
 arduino-cli monitor -p COM3 -c 115200
-# [wifi] status=1   (NO_SSID_AVAIL: AP hidden, powered off, or 5 GHz only)
+# (the first five seconds are deliberately quiet: that is the boot settle window)
+# [wifi] status=1 (no ssid)   (AP hidden, powered off, or 5 GHz only)
 
 # 3. Fully wired: the LED blinks and says so.
 #    The chain roots in DigiCert Global Root G2, which ships with every
@@ -125,7 +130,7 @@ mosquitto_pub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" \
 # [led] queued command Morse: .-.
 ```
 
-Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds and watch the log: `status=1` while the AP is absent, then `[wifi] reconnect attempt=1 wait=2000 ms`, `attempt=2 wait=4000 ms`, and so on, followed by a new IP, a fresh SUBACK and a republished `online` when it returns. The next outage starts again at 2 s. Without the republish, a device that saw one blip would stay silent until someone power-cycled it.
+Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds and watch the log: `status=1 (no ssid)` while the AP is absent, then `[wifi] reconnect attempt=1 wait=2000 ms`, `attempt=2 wait=4000 ms`, and so on, followed by a new IP, a fresh SUBACK and a republished `online` when it returns. The next outage starts again at 2 s. Without the republish, a device that saw one blip would stay silent until someone power-cycled it.
 
 To check the last will, watch `device/state` and pull the USB cable: `offline` arrives about 15 s later, once the broker's keepalive expires, and `online` returns when the board boots again. A board that is reset while the broker connection is still alive produces `offline` and `online` within the same second — session takeover publishes the previous connection's will.
 
@@ -137,9 +142,11 @@ To check the last will, watch `device/state` and pull the USB cable: `offline` a
 
 **Compile with `PSRAM=opi`.** The ESP32 core defaults to `PSRAM=disabled`; leaving it makes `psramFound()` false at boot, latching the solid-red hardware fault that masks every Morse pattern.
 
+**A boot that does not lie.** The board goes dark for five seconds between the self-test and the first association, and that is on purpose: the log of a healthy cold boot now reads `settling` → `status=6 (disconnected)` → `associated` → `connected` → `publish acknowledged`, with no retry loop and no fault colour. Two mechanisms keep it that way. The settle window lets the platform finish coming up before the radio starts, and the attempt state machine forbids a second `begin()` while one is open, so the retry loop cannot abort the very connection it is waiting for. The cost is about five seconds of extra time-to-online and one extra flag in `loop()`; the alternative was a boot that photographs as a failure.
+
 **Bounded logs, FIFO eviction.** Serial output mirrors to LittleFS in 8 KB numbered files, 8 files maximum (64 KB cap), oldest deleted first. A mutex protects rotation because MQTT callbacks and the main loop run on different cores. The active file stays open between lines, so a line costs one `write` instead of an open, a write and a close. LittleFS commits in whole blocks, so the handle is synced at most once per second (`LOG_SYNC_INTERVAL_MS`): a power cut loses at most the last second of log, where syncing every line would rewrite a 4 KB block per line.
 
-**A last will instead of a stale `online`.** A retained `online` outlives the device that published it, so a power cut would leave a subscriber believing the board is alive. The connect packet therefore registers a retained `offline` on the same topic: the broker publishes it when the connection ends any way other than a clean DISCONNECT, and the device's next boot republishes `online`. A hard power cut leaves the broker's socket half-open, so the will fires when the keepalive expires — observed at about 12 s, bounded by 1.5 × keepalive — or immediately when the device already reconnected, because session takeover publishes the previous connection's will. Cost is one line in `setup()`; the alternative, a heartbeat topic with expiry, needs a subscriber that understands expiry.
+**A last will instead of a stale `online`.** A retained `online` outlives the device that published it, so a power cut would leave a subscriber believing the board is alive. The connect packet therefore registers a retained `offline` on the same topic: the broker publishes it when the connection ends any way other than a clean DISCONNECT, and the device's next boot republishes `online`. A hard power cut leaves the broker's socket half-open, so the will fires when the keepalive expires — observed at 12 s to 22 s, bounded by 1.5 × keepalive — or immediately when the device already reconnected, because session takeover publishes the previous connection's will. Cost is one line in `setup()`; the alternative, a heartbeat topic with expiry, needs a subscriber that understands expiry.
 
 ## License
 

@@ -24,6 +24,24 @@
 #define WIFI_RETRY_BASE_MS 2000
 #define WIFI_RETRY_MAX_MS 60000
 
+// Boot settle window. setup() finishes the on-device bring-up first (LittleFS
+// mount, PSRAM check, LED driver, the SDK's own tasks) and only then waits this
+// long before starting the radio. Starting it earlier races those tasks: the
+// first association gets aborted or delayed, and the log reads like a network
+// failure that never happened.
+#define BOOT_SETTLE_MS 5000
+
+// How long one association attempt may stay open before the next begin() is
+// allowed. An attempt closes early when the driver reports a terminal status
+// (no SSID, connect failed, connection lost) or a link; otherwise it is closed
+// when this window expires, because the station occasionally accepts connect()
+// and then never associates — the pre-5 s code hid that behind a blind retry
+// every 2 s. Six seconds is roughly twice the slowest healthy association seen
+// on this board. While an attempt is open no second begin() is issued: the
+// driver rejects it ("sta is connecting, cannot set config") and the first
+// attempt dies with it.
+#define WIFI_ATTEMPT_TIMEOUT_MS 6000
+
 // MQTT reconnect backoff. Mirrors the Wi-Fi policy: the first retry waits
 // MQTT_RETRY_BASE_MS and the wait doubles after every attempt, capped at
 // MQTT_RETRY_MAX_MS. A flat interval hammers a broker that is throttling the

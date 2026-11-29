@@ -28,6 +28,12 @@ static bool wifiRetryActive = false;
 static uint16_t wifiRetryCount = 0;
 static uint32_t wifiRetryDelayMs = WIFI_RETRY_BASE_MS;
 static uint32_t wifiLastAttemptMs = 0;
+// True between begin() and the point where the driver reports either a link or
+// a terminal failure. A retry is withheld while it is set: a second begin()
+// aborts the attempt in progress, and the abort then looks like a connection
+// failure. The flag lives on the loop task because the event callback cannot
+// tell an initial "disconnected" notification from a failed attempt.
+static bool wifiAttemptOpen = false;
 
 // MQTT retry schedule, owned by the loop task for the same reason. It exists
 // because a broker that is throttling or banning the client id drops every
@@ -50,6 +56,86 @@ static void resetMqttBackoff()
   mqttRetryDelayMs = MQTT_RETRY_BASE_MS;
 }
 
+// Single entry point for starting an association, so the attempt window and
+// the "open" flag cannot drift apart. The driver rejects the call when it is
+// already connecting, in which case nothing was started and the attempt stays
+// closed so the retry loop can issue another one shortly.
+static bool beginWifiAttempt()
+{
+  wifiLastAttemptMs = millis();
+  const bool started = WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  wifiAttemptOpen = started;
+  if (!started)
+  {
+    DeviceLog::write("[wifi] begin() refused while the driver is busy; retrying\n");
+  }
+  return started;
+}
+
+// Statuses that end an attempt in failure. Everything else — idle, idle while
+// connecting, plain disconnected — means the driver is still working on it.
+static bool wifiStatusIsTerminal(wl_status_t status)
+{
+  return status == WL_NO_SSID_AVAIL || status == WL_CONNECT_FAILED ||
+         status == WL_CONNECTION_LOST;
+}
+
+// Fold the link state into the attempt flag, once per loop tick. An attempt
+// that hangs without any status change is closed after the timeout so retries
+// cannot be withheld for the rest of the uptime. A failed attempt — not a
+// boot-time "disconnected" notification — is what earns the orange fault.
+static void updateWifiAttemptState()
+{
+  if (!wifiAttemptOpen)
+  {
+    return;
+  }
+  if (WiFi.isConnected())
+  {
+    wifiAttemptOpen = false;
+    return;
+  }
+  if (wifiStatusIsTerminal(WiFi.status()))
+  {
+    StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
+    wifiAttemptOpen = false;
+    return;
+  }
+  if (millis() - wifiLastAttemptMs >= WIFI_ATTEMPT_TIMEOUT_MS)
+  {
+    // A retry is the recovery, not a fault: the LED stays out of it and the
+    // next attempt is issued by the retry loop.
+    DeviceLog::write("[wifi] no link after %u ms; retrying\n",
+                     static_cast<unsigned>(WIFI_ATTEMPT_TIMEOUT_MS));
+    wifiAttemptOpen = false;
+  }
+}
+
+// The driver reports integers; a bare "status=6" in the log reads like a
+// failure even when it is a normal step of the boot sequence.
+static const char *wifiStatusName(wl_status_t status)
+{
+  switch (status)
+  {
+  case WL_IDLE_STATUS:
+    return "idle/connecting";
+  case WL_NO_SSID_AVAIL:
+    return "no ssid";
+  case WL_SCAN_COMPLETED:
+    return "scan done";
+  case WL_CONNECTED:
+    return "connected";
+  case WL_CONNECT_FAILED:
+    return "connect failed";
+  case WL_CONNECTION_LOST:
+    return "connection lost";
+  case WL_DISCONNECTED:
+    return "disconnected";
+  default:
+    return "unknown";
+  }
+}
+
 static void startWifiRetryLoop()
 {
   if (wifiRetryActive)
@@ -62,7 +148,6 @@ static void startWifiRetryLoop()
   DeviceLog::write("[wifi] retry loop started, first wait=%lu ms\n",
                    static_cast<unsigned long>(wifiRetryDelayMs));
 }
-
 static void stopWifiRetryLoop()
 {
   if (!wifiRetryActive)
@@ -86,17 +171,22 @@ static void runWifiRetryLoop()
     stopWifiRetryLoop();
     return;
   }
+  // While the driver is still working on the previous attempt, a second
+  // begin() aborts it and the abort looks like a connection failure.
+  if (wifiAttemptOpen)
+  {
+    return;
+  }
   const uint32_t now = millis();
   if (now - wifiLastAttemptMs < wifiRetryDelayMs)
   {
     return;
   }
-  wifiLastAttemptMs = now;
   ++wifiRetryCount;
   DeviceLog::write("[wifi] reconnect attempt=%u wait=%lu ms\n",
                    static_cast<unsigned>(wifiRetryCount),
                    static_cast<unsigned long>(wifiRetryDelayMs));
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  beginWifiAttempt();
   const uint32_t doubled = wifiRetryDelayMs * 2;
   wifiRetryDelayMs = doubled > WIFI_RETRY_MAX_MS ? WIFI_RETRY_MAX_MS : doubled;
 }
@@ -232,16 +322,30 @@ static void onMqttSubscribe(uint16_t packetId,
 
 static void onWiFiEvent(WiFiEvent_t event)
 {
+  // Only this callback touches the flag, and it always runs on the esp_event
+  // task, so no atomics are needed here.
+  static bool linkEstablished = false;
   switch (event)
   {
+  case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+    DeviceLog::defer("[wifi] associated\n");
+    break;
   case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+    linkEstablished = true;
     DeviceLog::defer("[wifi] connected, IP=%s\n", WiFi.localIP().toString().c_str());
     reconnectMqtt.store(true);
     lastReconnect.store(0);
     break;
   case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-    DeviceLog::defer("[wifi] disconnected\n");
-    StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
+    // The driver also emits this while it is merely starting up, before the
+    // first association. Logging it then reads like a connection failure that
+    // never happened; a real failure to connect is reported by the attempt
+    // state machine once the status turns terminal.
+    if (linkEstablished)
+    {
+      DeviceLog::defer("[wifi] disconnected\n");
+      StatusLed::setFault(StatusLed::FAULT_NETWORK, true);
+    }
     reconnectMqtt.store(false);
     break;
   default:
@@ -302,6 +406,14 @@ void setup()
   DeviceLog::write("[boot] clientId=%s\n", clientId);
   DeviceLog::write("[boot] will %s=%s qos=1 retain=1\n", TOPIC_STATE, STATE_OFFLINE);
 
+  // Deliberate settle window: the radio starts only after LittleFS, PSRAM, the
+  // LED driver and the SDK's own tasks have finished coming up. Starting it
+  // from the first instructions races that bring-up, which surfaces as an
+  // aborted first association and a log that reads like a network failure.
+  DeviceLog::write("[boot] settling %u ms before Wi-Fi start\n",
+                   static_cast<unsigned>(BOOT_SETTLE_MS));
+  delay(BOOT_SETTLE_MS);
+
   WiFi.persistent(false);
   // The retry loop below owns reconnection so the backoff state stays local
   // and deterministic; the SDK auto-reconnect would bypass it.
@@ -313,8 +425,14 @@ void setup()
   DeviceLog::write("[boot] wifi power save=%d\n", WiFi.getSleep() ? 1 : 0);
   WiFi.onEvent(onWiFiEvent);
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  startWifiRetryLoop();
+  // Credentials left in NVS make the driver start its own connection the
+  // moment the interface comes up. The connect() that follows is then treated
+  // as "already connecting", does nothing, and the boot stalls until a retry.
+  // The sketch owns the credentials (secrets.h), so drop the stored copy.
+  WiFi.disconnect(true, true);
+  // The first association owns its own window; loop() starts the retry loop
+  // only once the driver has reported an outcome for it.
+  beginWifiAttempt();
 
   mqttClient.setCACert(rootCA);
   mqttClient.setCredentials(MQTT_USER, MQTT_PASS);
@@ -345,19 +463,29 @@ void loop()
   wl_status_t wifiStatus = WiFi.status();
   if (wifiStatus != lastWifiStatus)
   {
-    // 1 = NO_SSID_AVAIL (AP not found), 4 = CONNECT_FAILED (auth), 3 = CONNECTED
-    DeviceLog::write("[wifi] status=%d\n", static_cast<int>(wifiStatus));
+    // The name matters as much as the number: "status=6" alone reads like a
+    // failure even when it is one normal step of the boot sequence.
+    DeviceLog::write("[wifi] status=%d (%s)\n", static_cast<int>(wifiStatus),
+                     wifiStatusName(wifiStatus));
     if (wifiStatus == WL_CONNECTED)
     {
-      stopWifiRetryLoop();
       // A fresh link deserves a fresh MQTT schedule.
       resetMqttBackoff();
     }
-    else if (lastWifiStatus == WL_CONNECTED)
-    {
-      startWifiRetryLoop();
-    }
     lastWifiStatus = wifiStatus;
+  }
+
+  // A driver that never reports an outcome would otherwise withhold every
+  // retry for the rest of the uptime.
+  updateWifiAttemptState();
+
+  // Retries begin only when the link is down and no attempt is still running.
+  // At boot that is once the first association has resolved one way or the
+  // other, instead of 2 s into it — which used to abort the attempt and look
+  // like a connection failure.
+  if (!wifiRetryActive && !WiFi.isConnected() && !wifiAttemptOpen)
+  {
+    startWifiRetryLoop();
   }
 
   runWifiRetryLoop();
