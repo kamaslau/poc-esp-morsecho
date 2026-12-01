@@ -50,7 +50,7 @@ The single onboard WS2812 carries traffic and fault state; the active buzzer mir
 | Business fault   | solid yellow                | silent       | MQTT subscribe/publish returns packet id 0                 |
 | Hardware fault   | solid red                   | silent       | LittleFS mount, PSRAM or LED mutex init fails              |
 
-Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`. Each pattern finishes with a 1 s dark gap before the next one starts.
+Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`; the boot settle loop pumps the same `update()`, which is what plays the self-test before `loop()` exists. Each pattern finishes with a 1 s dark gap before the next one starts.
 
 The buzzer is driven from `show()`, the single exit point for every LED transition, so sound and light switch in the same call, including the silent 1 s gap. Latched faults mute it: the LED holds a solid colour while the buzzer stays quiet. The boot self-test beeps three short tones in step with its white blinks.
 
@@ -60,7 +60,7 @@ The buzzer is optional. A one-wire active buzzer has no feedback path, so availa
 
 ## Runtime behaviour
 
-**Boot.** After the self-test the sketch waits `BOOT_SETTLE_MS` (5 s) before it touches the radio, logging `[boot] settling 5000 ms before Wi-Fi start`. That window belongs to everything that has to be up first — LittleFS mount, PSRAM check, the LED driver, the SDK's own tasks. Starting the radio from the first instruction races that bring-up: the first association is issued before the driver is ready, never completes, and the log reads like a network failure that did not happen. The credential copy in NVS is erased just before the first `begin()` for the same reason — a stored credential makes the driver start its own connection, and the `connect()` that follows is then ignored as "already connecting". A healthy cold boot therefore reads `settling` → `status=6 (disconnected)` → `associated` → `connected` → `publish acknowledged`, reaching retained `online` about 12 s after power-on.
+**Boot.** The boot self-test is not a blocking loop: `StatusLed::begin()` only initialises the driver and the mutex, and the three white blinks are queued like a command reply. `setup()` then serves `BOOT_SETTLE_MS` (5 s) before it touches the radio, logging `[boot] settling 5000 ms before Wi-Fi start`, and renders the queued pattern from that wait — so the blink costs nothing on the critical path. The window itself belongs to everything that has to be up first — LittleFS mount, PSRAM check, the LED driver, the SDK's own tasks. Starting the radio from the first instruction races that bring-up: the first association is issued before the driver is ready, never completes, and the log reads like a network failure that did not happen. The credential copy in NVS is erased just before the first `begin()` for the same reason — a stored credential makes the driver start its own connection, and the `connect()` that follows is then ignored as "already connecting". The wait also runs the log flush, so the boot lines are on flash before the radio starts rather than after it — a board that wedges inside the window still has a log that says what it was doing. A healthy cold boot therefore reads `settling` → `status=6 (disconnected)` → `associated` → `connected` → `publish acknowledged`, reaching retained `online` about 11 s after power-on.
 
 Wi-Fi status changes are logged by number **and** name, `[wifi] status=6 (disconnected)` or `[wifi] status=1 (no ssid)`, because `status=6` alone reads like a failure when it is one normal step of the boot.
 
@@ -78,7 +78,7 @@ MQTT reconnection follows the same shape: 2 s after a drop, doubling to 60 s, re
 
 ### Morse timing
 
-Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. From first flash to the end of its trailing gap, `sos` occupies about 6.2 s, `livez` about 2.4 s, `HH` about 4.4 s. The playback clock advances by the nominal element duration rather than by the loop timestamp, so a 10 ms tick does not accumulate drift across a long pattern. Every queued pattern ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command.
+Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 3 units off between letters. From first flash to the end of its trailing gap, `sos` occupies about 6.2 s, `livez` about 2.4 s, `HH` about 4.4 s. The playback clock advances by the nominal element duration rather than by the loop timestamp, so a 10 ms tick does not accumulate drift across a long pattern. Every queued pattern ends with a 1 s dark gap, so a received `livez` reads as blue R, pause 1 s, green R, pause 1 s — with the buzzer following the same on/off edges and staying quiet during both pauses. A three-blink white self-test with three matching beeps at boot confirms both output paths without needing an MQTT command; it is queued like a reply and played by the settle loop, so it also proves the queue and the playback engine.
 
 ## Usage
 
@@ -120,7 +120,7 @@ mv secrets.h.bak secrets.h
 
 # 2. Credentials present but SSID not broadcasting: logs why, keeps retrying.
 arduino-cli monitor -p COM3 -c 115200
-# (the first five seconds are deliberately quiet: that is the boot settle window)
+# (the LED blinks its self-test, then stays dark: the boot settle window)
 # [wifi] status=1 (no ssid)   (AP hidden, powered off, or 5 GHz only)
 
 # 3. Fully wired: the LED blinks and says so.
@@ -148,7 +148,7 @@ To check the last will, watch `device/state` and pull the USB cable: `offline` a
 
 **Compile with `PSRAM=opi`.** The ESP32 core defaults to `PSRAM=disabled`; leaving it makes `psramFound()` false at boot, latching the solid-red hardware fault that masks every Morse pattern.
 
-**A boot that does not lie.** The board stays dark for five seconds between the self-test and the first association, and that is on purpose: a log that reports a failure the board never had is worse than a boot that takes five seconds longer. The settle window and the attempt state machine described under *Runtime behaviour* are what keep it honest. The cost is about five seconds of extra time-to-online and one extra flag in `loop()`; the alternative was a boot that photographs as a failure.
+**A boot that does not lie.** The board blinks its self-test, then stays dark until the settle window ends and the first association is issued, and that is on purpose: a log that reports a failure the board never had is worse than a boot that takes five seconds longer. The settle window and the attempt state machine described under *Runtime behaviour* are what keep it honest. The cost is about five seconds of extra time-to-online and one extra flag in `loop()`; the alternative was a boot that photographs as a failure.
 
 **Bounded logs, FIFO eviction.** Serial output mirrors to LittleFS in 8 KB numbered files, 8 files maximum (64 KB cap), oldest deleted first. A mutex protects rotation because MQTT callbacks and the main loop run on different cores. The active file stays open between lines, so a line costs one `write` instead of an open, a write and a close. LittleFS commits in whole blocks, so the handle is synced at most once per second (`LOG_SYNC_INTERVAL_MS`): a power cut loses at most the last second of log, where syncing every line would rewrite a 4 KB block per line. That commit has exactly one owner — the flush that runs on every loop tick — so a burst of lines cannot trigger a sync per line.
 

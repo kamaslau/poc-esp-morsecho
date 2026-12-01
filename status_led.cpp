@@ -188,16 +188,6 @@ namespace StatusLed
     // show() would skip black because lastColour already starts black.
     FastLED.clear(true);
     lastColour = CRGB::Black;
-    // Boot self-test: three white blinks (and matching short beeps when a
-    // buzzer is fitted) prove the output paths without MQTT. The buzzer is
-    // not muted during this test.
-    for (uint8_t i = 0; i < 3; ++i)
-    {
-      show(CRGB::White);
-      delay(250);
-      show(CRGB::Black);
-      delay(250);
-    }
     return ok;
   }
 
@@ -251,6 +241,17 @@ namespace StatusLed
   {
     DeviceLog::defer("[led] queued command Morse: %s\n", code);
     enqueue(colour, code);
+  }
+
+  // Self-test pattern: three white blinks, one unit lit and one unit dark each.
+  // Queued like a command reply, so the check covers the mutex, the queue and
+  // the playback engine instead of only the RMT output.
+  static const char MORSE_SELFTEST[] = ". . .";
+
+  void selfTest()
+  {
+    DeviceLog::write("[led] self-test queued: three white blinks\n");
+    enqueue(CRGB::White, MORSE_SELFTEST);
   }
 
   void setFault(Fault fault, bool active)

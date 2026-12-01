@@ -74,6 +74,23 @@ static void onCommand(const char *command, bool truncated)
   }
 }
 
+// The settle window is also the self-test's stage. The blink used to be a
+// blocking loop inside StatusLed::begin(), which cost 1.5 s before the window
+// even started; it is now a queued pattern that StatusLed::update() renders
+// here. Pumping the loop's own work during the wait has a second benefit: the
+// boot lines reach LittleFS during the settle instead of after it, so a board
+// that wedges inside the window still has a log that says what it was doing.
+static void settleBeforeRadio()
+{
+  const uint32_t start = millis();
+  while (millis() - start < BOOT_SETTLE_MS)
+  {
+    DeviceLog::flush();
+    StatusLed::update();
+    delay(10);
+  }
+}
+
 void setup()
 {
   Serial.begin(115200);
@@ -100,6 +117,13 @@ void setup()
     StatusLed::setFault(StatusLed::FAULT_HARDWARE, true);
     DeviceLog::write("[led] hardware fault latched (solid red)\n");
   }
+  else
+  {
+    // Queued only on a clean self-check: a latched hardware fault suppresses
+    // the pattern anyway, and logging a blink that will not play would be the
+    // kind of dishonest boot log the settle window exists to prevent.
+    StatusLed::selfTest();
+  }
 
   const uint64_t chipId = ESP.getEfuseMac();
   snprintf(clientId, sizeof(clientId), "esp32s3-%06lx",
@@ -112,9 +136,10 @@ void setup()
   // LED driver and the SDK's own tasks have finished coming up. Starting it
   // from the first instructions races that bring-up, which surfaces as an
   // aborted first association and a log that reads like a network failure.
+  // The self-test plays inside this window rather than in front of it.
   DeviceLog::write("[boot] settling %u ms before Wi-Fi start\n",
                    static_cast<unsigned>(BOOT_SETTLE_MS));
-  delay(BOOT_SETTLE_MS);
+  settleBeforeRadio();
 
   WifiLink::setUnavailableHandler(onLinkUnavailable);
   WifiLink::begin();

@@ -33,9 +33,18 @@ namespace StatusLed
   extern const CRGB COLOUR_LIVEZ;   // green
   extern const CRGB COLOUR_UNKNOWN; // white
 
-  // Initialise FastLED, create the mutex and run the boot self-test (white).
-  // Returns false when the mutex could not be allocated.
+  // Initialise FastLED, create the mutex and latch a known-off frame. Returns
+  // false when the mutex could not be allocated.
+  //
+  // Non-blocking on purpose: the boot self-test is queued separately and played
+  // by update(), so setup() does not pay 1.5 s of delay() before the radio
+  // starts. The mutex still exists before any callback can latch a fault.
   bool begin();
+
+  // Queue the boot self-test: three white blinks played through the ordinary
+  // queue, so the mutex, the queue, update() and the buzzer path are all
+  // exercised before the radio starts. Nothing plays until update() runs.
+  void selfTest();
 
   // True when BUZZER_ENABLED is set. A one-wire active buzzer has no feedback
   // path, so availability comes from configuration, not a runtime probe.
