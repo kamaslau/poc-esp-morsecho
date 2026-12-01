@@ -1,6 +1,6 @@
 # AGENTS.md — poc-esp-morsecho project history
 
-For anyone picking up this repository: README describes the current behaviour; this file records **why the code looks the way it does** and which failures have already been diagnosed, so the same ground is not covered twice.
+For anyone picking up this repository: README describes the current behaviour; this file records **why the code looks the way it does** and which failures have already been diagnosed, so the same ground is not covered twice. It records only settled decisions — open work and environment notes live in `.agents/memories/MEMORY.md`.
 
 ## Scope
 
@@ -92,6 +92,7 @@ Items 1-15 keep one paragraph each: the decision and the failure that forced it.
 - `log.h/.cpp` — serial + LittleFS dual write, FIFO rotation, persistent file handle with a 1 s sync, deferred ring, mutex
 - `secrets.example.h` — credential template; copy to `secrets.h` and fill in
 - `README.md` — user-facing documentation; `AGENTS.md` — this file; `LICENSE` — AGPL-3.0
+- `.agents/memories/MEMORY.md` — project memory: build/flash commands, device facts, invariants, open work, work log
 
 ## Build and verification
 
@@ -103,21 +104,6 @@ arduino-cli monitor -p COM3 -c 115200
 ```
 
 End-to-end criteria: a cold boot logs `[boot] settling 5000 ms before Wi-Fi start`, then `[wifi] status=6 (disconnected)`, `associated`, `connected`, and reaches retained `online` about 12 s after power-on with no retry line and no fault colour; `device/state` is retained QoS 1 `online`, and turns retained `offline` within about 22 s of losing power (broker keepalive) before returning to `online` on the next boot; `sos`, `livez` and any unknown payload produce blue R, a 1 s dark gap, then red SOS, green R or white HH, followed by another 1 s gap — with the buzzer sounding on every lit edge and silent in every gap; network fault is solid orange, business fault yellow, hardware fault red, all three completely silent. With the AP absent, logs show `[wifi] status=1 (no ssid)`, `[wifi] attempt failed: no ssid, next in 4000 ms` then `8000 ms` (the `no ssid` ceiling), and `[wifi] reconnect attempt=N wait=... ms` between them, followed by a link and `[wifi] retry loop ended after N attempt(s)` within about ten seconds of the AP returning; a failure against a present AP climbs to 60000 instead.
-
-## Open issues
-
-Known defects and risks that were found but deliberately not fixed. Each entry carries the evidence and the shape of the fix, so the next person starts from what is known instead of rediscovering it.
-
-| # | Issue | Where | What it looks like | Fix |
-| --- | --- | --- | --- | --- |
-| 1 | ~~`connect()` and `loop()` run on different tasks~~ | `.ino` | **Resolved 2026-11-29.** The client is constructed as `espMqttClientSecure mqttClient(1, 0)`, so the library owns its task and the hand-rolled `mqttLoopTask` is gone. `_state` turned out to be `std::atomic<State>`, so the original UB framing was imprecise: the change removes an unnecessary task, not a confirmed crash. | None. |
-| 2 | ~~Cross-task flags have no `volatile`~~ | `.ino` | **Resolved 2026-11-29.** `reconnectMqtt` / `lastReconnect` are `std::atomic<bool>` / `<uint32_t>` with explicit `load()`/`store()`; atomics give ordering, `volatile` only suppresses hoisting. | None. |
-| 3 | ~~LittleFS writes from the Wi-Fi event task~~ | `log.h/.cpp` | **Resolved 2026-11-29.** `defer()` fills a 16 × 256-byte ring under its own mutex and `flush()` drains it from `loop()`; no callback touches LittleFS. Costs ~4 KB static RAM. | None. |
-| 4 | ~~A full Morse queue drops patterns silently~~ | `status_led.h/.cpp` | **Resolved 2026-11-29.** `takeDroppedJobs()` drains a counter from `loop()`; the deferred ring got the same treatment. The burst test reports `dropped=33` patterns and `dropped=63` lines. | None. |
-| 5 | ~~The fault-clear change is not build-verified~~ | `.ino` | **Resolved 2026-11-29.** A temporary boot hook latched `FAULT_BUSINESS`; the log showed it cleared right after `[mqtt] connected`. Hook removed and the clean build reflashed. | None. |
-| 6 | First association occasionally never reports an outcome | `.ino` attempt state machine | **Open, observed 2026-11-29.** About one cold boot in eight: `status=6 (disconnected)` right after the settle window, then no `associated` for the whole 6 s window, then `attempt failed: no link within the window, next in 4000 ms`, and the next attempt connects normally (retained `online` about 4 s later, `regress.mjs` 6/6). The NVS credential erase in journey 17 made this rarer, not impossible, so that theory was incomplete. Harmless for the POC now that the window expires and retries instead of withholding them, but the first boot after power-on can take ~8 s longer. | Log `WiFi.disconnectReason()` per attempt to see whether the driver reports `NO_AP_FOUND` late or nothing at all; if it reports nothing, try an explicit `WiFi.scanNetworks()` before `begin()` so the association starts from a known scan result |
-
-Items 1-5 are closed: each row keeps one line of evidence, and the matching journey item keeps the story. Item 6 is the one open defect — an intermittent first-association stall that the retry window now recovers from. The missing last will was closed in journey item 16, after the POC scope decision was reversed.
 
 ## Optimisation backlog
 

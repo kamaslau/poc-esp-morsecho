@@ -1,0 +1,74 @@
+# Memory — poc-esp-morsecho
+
+Single memory file for this repository: stable facts first, then the work log. Design reasoning lives in `AGENTS.md`, user-facing behaviour in `README.md`. Open work is tracked here rather than in the documents.
+
+## Repository
+
+- Code: `C:\Users\kamas\Apps\poc-esp-morsecho`, branch `main`; remote `git@github.com:kamaslau/poc-esp-morsecho.git` (public). HEAD was `1e6a170` when this file moved into the repository; `git log -1` is authoritative.
+- Commits stay local unless the user asks to push; `origin/main` deliberately lags behind.
+- `README.md` = behaviour, usage, verification. `AGENTS.md` = why (journey, constraints, file map, optimisation backlog, not implemented). Any behaviour change updates both.
+
+## Build and flash
+
+- CLI: `C:/Users/kamas/AppData/Local/arduino-cli/arduino-cli.exe`; FQBN `esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi`.
+- `compile ... --build-path C:/Users/kamas/AppData/Local/Temp/esp-build-wifi .`, then `upload -p COM3` **with the same build path**; a fresh path costs 10+ minutes.
+- Buzzerless build: add `--build-property "compiler.cpp.extra_flags=-DBUZZER_ENABLED=0"` and a second build path (`esp-build-wifi-nobuz`).
+- `monitor` takes the baud rate as `-c 115200` (`-b` means FQBN).
+- Serial capture: `arduino-cli monitor` exits when stdout is not a TTY, so use `serialport` from `C:/Users/kamas/AppData/Local/Temp/mqtt-test/` (`boot-timeline.mjs`, `regress.mjs`, `lwt3.mjs`, `rotation.mjs`, `drop-test.mjs`).
+- esptool: `C:/Users/kamas/AppData/Local/Arduino15/packages/esp32/tools/esptool_py/5.3.1/esptool.exe`.
+
+## Toolchain (newest stable, checked 2026-11-29)
+
+arduino-cli 1.6.0 · esp32:esp32 4.0.0 · FastLED 3.10.10 · espMqttClient 1.7.3 · Async TCP 3.6.1. No `sketch.yaml`: profile mode cannot resolve espMqttClient.
+
+## Device
+
+ESP32-S3 N16R8, native USB CDC (COM3, `VID 303A:PID 1001`). WS2812 on GPIO48 via FastLED/RMT. Optional active buzzer: `+` 3V3, `-` GPIO4, so LOW sounds (`BUZZER_ACTIVE_HIGH 0`). 2.4 GHz WPA3-Personal only. MQTT over TLS on 8883, CA = DigiCert Global Root G2, verification never skipped.
+
+## Invariants
+
+- `device/state` is retained QoS 1: `online` from the device, `offline` from the broker as the last will (payload must outlive the connection; espMqttClient stores the pointer).
+- `system/command` is not retained; an unknown payload answers white HH and is not a fault.
+- Fault priority hardware > business > network; latched faults are silent; latching drops the Morse queue, clearing keeps recovery traffic.
+- Playback state is written only by `update()`; callbacks set `queueResetPending` or enqueue; `stateMutex` is taken with `portMAX_DELAY`.
+- No callback touches LittleFS: `DeviceLog::defer()` then `flush()` from `loop()`. Command payloads live in a fixed 65-byte buffer with in-place trim.
+- Wi-Fi: settle window `BOOT_SETTLE_MS` 5 s, NVS credentials erased before the first `begin()`, SDK auto-reconnect off, one attempt at a time (closes on a link, a terminal status after `WIFI_SCAN_GRACE_MS` 3 s, or a 6 s window); backoff doubles from 2 s, 8 s ceiling for `no ssid`, 60 s otherwise.
+- MQTT: doubling backoff 2 s → 60 s, reset on a connection or a fresh link.
+
+## Open work
+
+- **Intermittent first-association stall** (`poc-esp-morsecho.ino`, attempt state machine). About one cold boot in eight: `status=6 (disconnected)` right after the settle window, no `associated` for the whole 6 s window, then `attempt failed: no link within the window, next in 4000 ms`, and the next attempt connects normally. The NVS credential erase made it rarer, not impossible, so that theory was incomplete. Harmless now that the window expires and retries, but the first boot after power-on can take ~8 s longer. Next step: log `WiFi.disconnectReason()` per attempt; if the driver reports nothing, try an explicit `WiFi.scanNetworks()` before `begin()`.
+- **Optimisation candidates** are ranked in `AGENTS.md` under `## Optimisation backlog` (log sync cadence, boot self-test on the critical path, loop tick, deferred-ring sizing, ring capacity). Read that table before proposing performance work; each row records why it was deliberately left undone.
+
+## Pitfalls
+
+- A Node probe whose `setTimeout` is never cleared prints a stale "none" line later and reads like a wrong result; `lwt3.mjs` clears its timer.
+- A raw LittleFS dump contains every historical block (copy-on-write), so repeated boot strings in it are snapshots, not reboots.
+- USB-JTAG bridge: DTR drives GPIO0 (`false` = download mode), RTS drives EN, so a normal reset is DTR=true with an RTS pulse.
+- `arduino-cli` writes to `C:\tmp` when a `/tmp` path is passed through the Bash tool; use explicit `C:/Users/kamas/AppData/Local/Temp/...`.
+- Python is only available as the `py -3` launcher; a script rewriting a file must write `newline='\n'` with `encoding='utf-8'` or it converts the whole file to CRLF.
+- A retained `livez` on `system/command` replays on every reconnect; clear it with an empty retained publish before a clean test run.
+
+## Work log
+
+Newest last. Measurements are kept where they explain a decision; superseded build sizes are dropped.
+
+### 2026-11-28
+
+- Buzzer entered the build matrix: `BUZZER_ENABLED=1` 1143139 B flash / 52096 B RAM, `=0` 1143107 / 52080. Flashed the enabled build; boot logged `selfcheck log=1 psram=1 led=1 buzzer=1`.
+
+### 2026-11-29
+
+- Verified `c0b7a86`: retained QoS 1 `device/state=online` from Node; `sos`, `livez` and an unknown payload produced blue R then red SOS, green R, white HH. Closed the fault-clear issue with a temporary boot hook (`FAULT_BUSINESS` cleared right after `[mqtt] connected`); hook removed.
+- MQTT harness in `%TEMP%/mqtt-test` (pnpm `mqtt` + `serialport`, CA exported to `ca.pem`, `secrets.h` parsed but never printed).
+- Client-id takeover: one takeover recovers on attempt 1; three in 10 s left a flat 5 s reconnect loop — broker throttling, not a firmware deadlock. That is why MQTT got the doubling backoff.
+- Hardening pass, 1144115 B / 56256 B RAM: six command paths verified; the 20-command burst reported `dropped=33` patterns and `dropped=63` lines, unchanged from the original.
+- Last will: app halted in the ROM downloader for 40 s → will at 16.2 s (keepalive expiry), retained `offline` at 30 s and 40 s, `online` 6 s after `esptool run`. A plain reset shows `offline`/`online` 70 ms apart because session takeover publishes the old connection's will.
+- Log handle reuse: after `erase-region 0x290000 0x160000`, 160 commands produced 122 command lines across one rotation, no malformed lines, no short writes. A raw dump holds one boot header per sync (22 while the file was under 4 KB) — what per-line syncing used to cost.
+- Boot settle: 6/6 clean cold boots after erasing the NVS credentials before the first `begin()`; before the erase 2 of 3 stalled for the full window.
+- AP-absent round: `WIFI_SSID` temporarily set to `absent-ap-probe` (`secrets.h` restored afterwards). Failures log `attempt failed: no ssid, next in 4000/8000 ms`; the cycle settles at ~11 s (3 s scan + 8 s ceiling). Recovery proven with a temporary `drop` command: drop → `attempt=1` → IP → retained `online` in ~2.4 s.
+- Docs tidy (`1e6a170`): README gained a `Runtime behaviour` section so Usage is only credentials/toolchain/build/flash; the will window is stated as 12–22 s; AGENTS journey items 1–15 condensed.
+
+### 2026-12-01
+
+- Project memory moved from the WorkBuddy workspace into `.agents/memories/MEMORY.md` and merged into this single file; the `## Open issues` ledger was removed from `AGENTS.md` because five of its six rows were closed and duplicated journey items 15–18. The one live defect moved to *Open work* above.
