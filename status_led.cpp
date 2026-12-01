@@ -2,6 +2,8 @@
 
 #include <FastLED.h>
 
+#include <atomic>
+
 #include "config.h"
 #include "log.h"
 
@@ -53,9 +55,15 @@ namespace StatusLed
   static FlashJob queue[QUEUE_SIZE];
   static size_t queueHead = 0;
   static size_t queueTail = 0;
-  // Written by MQTT callbacks under stateMutex, drained by loop() so the log
-  // line is emitted on the task that owns LittleFS.
-  static uint32_t droppedJobs = 0;
+  // Written by MQTT callbacks under stateMutex, returned without the lock by
+  // takeDroppedJobs(): the consumer swaps the counter to zero, so it never
+  // needs to read a value that is being incremented.
+  static std::atomic<uint32_t> droppedJobs{0};
+
+  // Set by every producer (enqueue, setFault) and cleared by update(). When it
+  // is clear and nothing is playing, update() has no work and skips the lock;
+  // it runs 100 times a second, almost always idle.
+  static std::atomic<bool> dirty{true};
 
   static uint8_t activeFaults = FAULT_NONE;
   // A latch asks for a queue reset instead of performing one: `phase`, `cursor`
@@ -201,16 +209,22 @@ namespace StatusLed
     }
     xSemaphoreTake(stateMutex, portMAX_DELAY);
     const size_t next = (queueTail + 1) % QUEUE_SIZE;
-    if (next != queueHead)
+    const bool queued = next != queueHead;
+    if (queued)
     {
       queue[queueTail] = FlashJob{colour, code};
       queueTail = next;
     }
     else
     {
-      ++droppedJobs;
+      // Counter only: takeDroppedJobs() reports it from the loop task.
+      droppedJobs.fetch_add(1, std::memory_order_relaxed);
     }
     xSemaphoreGive(stateMutex);
+    if (queued)
+    {
+      dirty.store(true);
+    }
   }
 
   static const char *faultName(uint8_t fault)
@@ -255,19 +269,21 @@ namespace StatusLed
     {
       activeFaults &= ~fault;
     }
-    // Only latching a fault clears pending patterns. Clearing a fault must
-    // not drop traffic signals queued by the recovery path (e.g. the state
-    // publish in onMqttConnect). The reset itself is deferred to update(),
-    // which owns the playback cursor.
-    if (active)
+    const bool changed = active != wasActive;
+    // Only a *new* latch clears pending patterns, and clearing a fault never
+    // does: the recovery path queues traffic (the `online` publish) that must
+    // stay visible. A repeated notification for a fault that is already
+    // latched — every failed connect attempt sends one — must not keep
+    // discarding what was queued since the first one.
+    if (active && changed)
     {
       queueResetPending = true;
     }
-    const bool changed = active != wasActive;
     xSemaphoreGive(stateMutex);
 
     if (changed)
     {
+      dirty.store(true);
       DeviceLog::defer("[led] fault %s %s\n", faultName(fault),
                        active ? "latched" : "cleared");
     }
@@ -275,6 +291,14 @@ namespace StatusLed
 
   void update()
   {
+    // Nothing was queued or latched since the last tick, and nothing is
+    // playing: the LED and the buzzer already show the right state, so the
+    // mutex round trip would buy nothing.
+    if (!dirty.exchange(false) && phase == Phase::Idle)
+    {
+      return;
+    }
+
     uint8_t fault = FAULT_NONE;
     bool resetPending = false;
     FlashJob job{CRGB::Black, nullptr};
@@ -363,14 +387,8 @@ namespace StatusLed
 
   uint32_t takeDroppedJobs()
   {
-    if (stateMutex == nullptr)
-    {
-      return 0;
-    }
-    xSemaphoreTake(stateMutex, portMAX_DELAY);
-    const uint32_t dropped = droppedJobs;
-    droppedJobs = 0;
-    xSemaphoreGive(stateMutex);
-    return dropped;
+    // Lock-free: the counter is only ever incremented by producers, and the
+    // consumer swaps it to zero, so no value is read mid-update.
+    return droppedJobs.exchange(0, std::memory_order_relaxed);
   }
 }

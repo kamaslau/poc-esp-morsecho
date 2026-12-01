@@ -189,7 +189,11 @@ namespace DeviceLog
   static char deferSlots[DEFER_CAPACITY][256];
   static size_t deferHead = 0;
   static size_t deferTail = 0;
-  static uint32_t deferredDropped = 0;
+  // Counters polled by flush() before it takes the ring lock. flush() runs on
+  // every loop tick (10 ms), so an idle device should not pay for a mutex
+  // round trip 100 times a second to discover that nothing is queued.
+  static std::atomic<uint32_t> pendingLines{0};
+  static std::atomic<uint32_t> droppedLines{0};
   static SemaphoreHandle_t deferMutex = nullptr;
 
   bool begin()
@@ -282,13 +286,9 @@ namespace DeviceLog
       currentSize += written;
       if (written == static_cast<size_t>(len))
       {
+        // The commit is owned by syncIfDue() and happens nowhere else, so a
+        // burst of lines pays one flash page rewrite instead of one per line.
         unsynced.store(true, std::memory_order_relaxed);
-        if (millis() - lastSyncMs >= LOG_SYNC_INTERVAL_MS)
-        {
-          current.flush();
-          lastSyncMs = millis();
-          unsynced.store(false, std::memory_order_relaxed);
-        }
       }
       else
       {
@@ -317,17 +317,23 @@ namespace DeviceLog
       vsnprintf(deferSlots[deferTail], sizeof(deferSlots[deferTail]), fmt, args);
       va_end(args);
       deferTail = next;
+      pendingLines.fetch_add(1, std::memory_order_relaxed);
     }
     else
     {
-      ++deferredDropped;
+      // Reported by flush() on the loop task, so a callback never formats a
+      // second line just to say the first one was dropped.
+      droppedLines.fetch_add(1, std::memory_order_relaxed);
     }
     xSemaphoreGive(deferMutex);
   }
 
   void flush()
   {
-    if (deferMutex != nullptr)
+    // Nothing queued and nothing dropped: the ring lock is not worth taking.
+    if (deferMutex != nullptr &&
+        (pendingLines.load(std::memory_order_relaxed) != 0 ||
+         droppedLines.load(std::memory_order_relaxed) != 0))
     {
       for (;;)
       {
@@ -335,21 +341,22 @@ namespace DeviceLog
         xSemaphoreTake(deferMutex, portMAX_DELAY);
         if (deferHead == deferTail)
         {
-          const uint32_t dropped = deferredDropped;
-          deferredDropped = 0;
           xSemaphoreGive(deferMutex);
-          if (dropped != 0)
-          {
-            write("[log] deferred queue full, dropped=%u line(s)\n",
-                  static_cast<unsigned>(dropped));
-          }
           break;
         }
         strncpy(line, deferSlots[deferHead], sizeof(line) - 1);
         line[sizeof(line) - 1] = '\0';
         deferHead = (deferHead + 1) % DEFER_CAPACITY;
+        pendingLines.fetch_sub(1, std::memory_order_relaxed);
         xSemaphoreGive(deferMutex);
         write("%s", line);
+      }
+
+      const uint32_t dropped = droppedLines.exchange(0, std::memory_order_relaxed);
+      if (dropped != 0)
+      {
+        write("[log] deferred queue full, dropped=%u line(s)\n",
+              static_cast<unsigned>(dropped));
       }
     }
 

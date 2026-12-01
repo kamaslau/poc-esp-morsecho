@@ -4,9 +4,10 @@ Single memory file for this repository: stable facts first, then the work log. D
 
 ## Repository
 
-- Code: `C:\Users\kamas\Apps\poc-esp-morsecho`, branch `main`; remote `git@github.com:kamaslau/poc-esp-morsecho.git` (public). HEAD was `1e6a170` when this file moved into the repository; `git log -1` is authoritative.
+- Code: `C:\Users\kamas\Apps\poc-esp-morsecho`, branch `main`; remote `git@github.com:kamaslau/poc-esp-morsecho.git` (public). HEAD was `4c8d491` when this round started; `git log -1` is authoritative.
 - Commits stay local unless the user asks to push; `origin/main` deliberately lags behind.
 - `README.md` = behaviour, usage, verification. `AGENTS.md` = why (journey, constraints, file map, optimisation backlog, not implemented). Any behaviour change updates both.
+- Layout: `poc-esp-morsecho.ino` (boot order, hooks, command policy) · `wifi_link` (attempt state machine) · `mqtt_link` (session, will, announce, parsing) · `backoff.h` (shared schedule) · `status_led` · `log`.
 
 ## Build and flash
 
@@ -31,9 +32,13 @@ ESP32-S3 N16R8, native USB CDC (COM3, `VID 303A:PID 1001`). WS2812 on GPIO48 via
 - `system/command` is not retained; an unknown payload answers white HH and is not a fault.
 - Fault priority hardware > business > network; latched faults are silent; latching drops the Morse queue, clearing keeps recovery traffic.
 - Playback state is written only by `update()`; callbacks set `queueResetPending` or enqueue; `stateMutex` is taken with `portMAX_DELAY`.
-- No callback touches LittleFS: `DeviceLog::defer()` then `flush()` from `loop()`. Command payloads live in a fixed 65-byte buffer with in-place trim.
+- No callback touches LittleFS: `DeviceLog::defer()` then `flush()` from `loop()`. Command payloads live in a fixed 65-byte buffer with in-place trim; a payload longer than that is answered with HH rather than matched by prefix.
+- No callback allocates. The Wi-Fi up log formats the IP into a 16-byte stack buffer.
+- `loop()` runs every 10 ms and must stay cheap when idle: `flush()`, `StatusLed::update()` and `takeDroppedJobs()` check an atomic first (pending line count, `dirty` bit, `exchange(0)`), so an idle tick takes no lock.
+- One owner per schedule (`backoff.h` doubles and clamps) and per flash commit (`syncIfDue()` only, called from `flush()`).
+- Serial output is best-effort: `Serial.setTxTimeoutMs(0)` under `ARDUINO_USB_CDC_ON_BOOT && ARDUINO_USB_MODE`, because the CDC write blocks up to 20 × 100 ms when a host stops reading. The LittleFS copy is the authoritative one.
 - Wi-Fi: settle window `BOOT_SETTLE_MS` 5 s, NVS credentials erased before the first `begin()`, SDK auto-reconnect off, one attempt at a time (closes on a link, a terminal status after `WIFI_SCAN_GRACE_MS` 3 s, or a 6 s window); backoff doubles from 2 s, 8 s ceiling for `no ssid`, 60 s otherwise.
-- MQTT: doubling backoff 2 s → 60 s, reset on a connection or a fresh link.
+- MQTT: doubling backoff 2 s → 60 s, reset on a connection or a fresh link. `wifi_link` reports "unavailable" (failed attempt or dropped link); the sketch maps that to `FAULT_NETWORK`.
 
 ## Open work
 
@@ -48,6 +53,8 @@ ESP32-S3 N16R8, native USB CDC (COM3, `VID 303A:PID 1001`). WS2812 on GPIO48 via
 - `arduino-cli` writes to `C:\tmp` when a `/tmp` path is passed through the Bash tool; use explicit `C:/Users/kamas/AppData/Local/Temp/...`.
 - Python is only available as the `py -3` launcher; a script rewriting a file must write `newline='\n'` with `encoding='utf-8'` or it converts the whole file to CRLF.
 - A retained `livez` on `system/command` replays on every reconnect; clear it with an empty retained publish before a clean test run.
+- `arduino-cli compile` skips unchanged sources, so `--warnings all` reports nothing for them; `touch *.ino *.cpp *.h` first. `--clean` on this project takes over ten minutes and gets killed, so never use it to force a warning pass.
+- The `%TEMP%/mqtt-test` harness loses its pnpm links when the temp tree is pruned (`Cannot find module ... debug`). Repair with `pnpm install --force --config.strict-dep-builds=false`; without that flag pnpm 12 aborts on `ERR_PNPM_IGNORED_BUILDS` for `@serialport/bindings-cpp`, and the prebuilt binding still works.
 
 ## Work log
 
@@ -72,3 +79,4 @@ Newest last. Measurements are kept where they explain a decision; superseded bui
 ### 2026-12-01
 
 - Project memory moved from the WorkBuddy workspace into `.agents/memories/MEMORY.md` and merged into this single file; the `## Open issues` ledger was removed from `AGENTS.md` because five of its six rows were closed and duplicated journey items 15–18. The one live defect moved to *Open work* above.
+- Global optimisation round, three passes. Performance: lock-free fast paths for `flush()`, `StatusLed::update()` and `takeDroppedJobs()`; the inline sync inside `DeviceLog::write()` removed so `syncIfDue()` is the only commit owner; `Serial.setTxTimeoutMs(0)` so a host that stops reading cannot block the loop (core waits up to 20 × 100 ms). Structure: `backoff.h`, `wifi_link.{h,cpp}`, `mqtt_link.{h,cpp}` extracted; the sketch is ~170 lines of boot order, hooks and command policy. Defects: only a *new* latch resets the Morse queue; the IP is formatted without `String` on the event task; an over-long payload is flagged and answered with HH instead of prefix-matched. Build 1145727 B / 56304 B RAM (`BUZZER_ENABLED=0`: 1145675 B). Verified 2/2 clean cold boots (12.6 s to `publish acknowledged`), `regress.mjs` 6/6, will online → offline at 22.6 s → online, 160-command burst with 168 command lines / 0 malformed / 0 short writes / 0 deferred drops, AP-absent cadence 4 s then 8 s with one orange latch. The 2.4 GHz AP was off during the first half of the round, so the retry path was verified on the real absent AP rather than a forged SSID.
