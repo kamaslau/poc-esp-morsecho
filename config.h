@@ -1,5 +1,24 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+
+// One station credential. The ESP32 station interface holds a single
+// ssid/password pair at a time — the driver cannot remember several networks —
+// so a multi-network setup is application-level: WifiLink keeps this list and
+// walks it by priority. The number wins, not the position in secrets.h.
+struct WifiCredential
+{
+  const char *ssid;
+  const char *password;
+  uint16_t priority;
+};
+
+// Defined exactly once in wifi_credentials.cpp, from WIFI_APS_INIT in
+// secrets.h; a definition in this header would be copied per translation unit.
+extern const WifiCredential WIFI_APS[];
+extern const size_t WIFI_AP_COUNT;
+
 // Credentials are gitignored so a working set never ships in the repository.
 // __has_include gives a useful error instead of a missing-file error.
 #if !__has_include("secrets.h")
@@ -7,8 +26,7 @@
 #else
 #include "secrets.h"
 
-#if !defined(WIFI_SSID) || !defined(WIFI_PASSWORD) || \
-    !defined(MQTT_HOST) || !defined(MQTT_PORT) || \
+#if !defined(WIFI_APS_INIT) || !defined(MQTT_HOST) || !defined(MQTT_PORT) || \
     !defined(MQTT_USER) || !defined(MQTT_PASS)
 #error "copy secrets.example.h to secrets.h and fill in the credentials"
 #endif

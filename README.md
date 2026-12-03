@@ -64,7 +64,7 @@ The buzzer is optional. A one-wire active buzzer has no feedback path, so availa
 
 Wi-Fi status changes are logged by number **and** name, `[wifi] status=6 (disconnected)` or `[wifi] status=1 (no ssid)`, because `status=6` alone reads like a failure when it is one normal step of the boot.
 
-**Reconnection.** The sketch owns Wi-Fi; SDK auto-reconnect is off. Attempts double from 2 s, and the ceiling depends on why the last one failed. An absent AP (`no ssid`) stops at 8 s: an attempt costs one scan and the AP may come back at any moment, so waiting a full minute to notice is not a recovery. A present AP that rejects the association climbs to 60 s, because hammering a counterpart that is already refusing does not help. The schedule resets when the link returns and is not carried into the next outage. Each attempt logs its outcome, `[wifi] attempt failed: no ssid, next in 8000 ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery. No retry is issued while an attempt is open; an attempt closes on a link, on a terminal status, or after `WIFI_ATTEMPT_TIMEOUT_MS` (6 s) as a fallback. A terminal status is believed only once the attempt is `WIFI_SCAN_GRACE_MS` (3 s) old, because the driver keeps the previous verdict until it produces a new one. A second `begin()` during an attempt makes the driver abort the first one, which is how a healthy boot used to end up looking like a failure.
+**Reconnection.** The sketch owns Wi-Fi; SDK auto-reconnect is off. `secrets.h` holds a candidate list (`WIFI_APS_INIT`) with a numeric priority per network. The ESP32 station interface itself stores only one SSID/password pair, so `wifi_link` walks the list by descending priority: an absent or rejecting candidate falls through to the next one immediately, and the backoff starts only after every candidate in that round has failed. Equal priorities keep their declaration order. Each attempt logs `[wifi] trying <ssid> priority=<n>`, so the selected path is visible without exposing the password. Attempts then double from 2 s, and the ceiling depends on why the round failed. An all-absent round (`no ssid`) stops at 8 s: each attempt costs one scan and an AP may come back at any moment, so waiting a full minute to notice is not a recovery. A round in which any AP was present but rejected the association climbs to 60 s, because hammering a counterpart that is already refusing does not help. The schedule resets when the link returns and is not carried into the next outage. Each completed round logs its outcome, `[wifi] attempt failed: no ssid, next in 8000 ms`, and `[wifi] retry loop ended after N attempt(s)` marks recovery. No retry is issued while an attempt is open; an attempt closes on a link, on a terminal status, or after `WIFI_ATTEMPT_TIMEOUT_MS` (6 s) as a fallback. A terminal status is believed only once the attempt is `WIFI_SCAN_GRACE_MS` (3 s) old, because the driver keeps the previous verdict until it produces a new one. A second `begin()` during an attempt makes the driver abort the first one, which is how a healthy boot used to end up looking like a failure.
 
 MQTT reconnection follows the same shape: 2 s after a drop, doubling to 60 s, reset on a successful connection or a fresh Wi-Fi link. A flat interval is not enough there because a broker that is throttling or banning a client id completes the handshake and drops it a moment later — retrying every few seconds keeps the penalty alive, while a doubling delay lets it expire. Attempts log as `[mqtt] connecting (attempt N, interval ... ms)`, and the drop reason is logged by name (`reason=TCP disconnected`) rather than as a number.
 
@@ -82,7 +82,7 @@ Unit = 200 ms: dot = 1 unit on, dash = 3 units on, 1 unit off between elements, 
 
 ## Usage
 
-`WIFI_SSID`, `WIFI_PASSWORD`, `MQTT_HOST`, `MQTT_USER` and `MQTT_PASS` are required. They live in `secrets.h`, which is gitignored. There is no built-in default — a default that works is a credential sitting in a public repository.
+`WIFI_APS_INIT` (at least one `{ssid, password, priority}` entry) and `MQTT_HOST`, `MQTT_USER` and `MQTT_PASS` are required. They live in `secrets.h`, which is gitignored. There is no built-in default — a default that works is a credential sitting in a public repository.
 
 ### Toolchain
 
@@ -118,7 +118,7 @@ arduino-cli compile --fqbn "esp32:esp32:esp32s3:CDCOnBoot=cdc,PSRAM=opi" .; echo
 # error: "copy secrets.example.h to secrets.h and fill in the credentials"
 mv secrets.h.bak secrets.h
 
-# 2. Credentials present but SSID not broadcasting: logs why, keeps retrying.
+# 2. Credentials present but no candidate SSID broadcasting: logs why, keeps retrying.
 arduino-cli monitor -p COM3 -c 115200
 # (the LED blinks its self-test, then stays dark: the boot settle window)
 # [wifi] status=1 (no ssid)   (AP hidden, powered off, or 5 GHz only)

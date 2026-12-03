@@ -35,6 +35,14 @@ namespace WifiLink
     wl_status_t lastStatus = WL_IDLE_STATUS;
     void (*unavailableHandler)() = nullptr;
 
+    // The driver holds one credential at a time. A round walks the candidate
+    // list by descending priority; the mask makes that order independent of
+    // the order in secrets.h and prevents an entry from being tried twice in
+    // one round. Equal priorities keep their declaration order.
+    uint8_t candidateTried = 0;
+    size_t candidate = 0;
+    FailKind roundFailKind = FAIL_NO_AP;
+
     // Statuses that end an attempt in failure. Everything else — idle, idle
     // while connecting, plain disconnected — means the driver is still working
     // on it.
@@ -77,6 +85,45 @@ namespace WifiLink
       }
     }
 
+    // Select the highest-priority candidate this round has not tried. Returns
+    // false once the list is exhausted. The list is capped at eight entries in
+    // wifi_credentials.cpp, so one byte is enough for the mask.
+    bool pickCandidate()
+    {
+      size_t best = WIFI_AP_COUNT;
+      uint16_t bestPriority = 0;
+      for (size_t i = 0; i < WIFI_AP_COUNT; ++i)
+      {
+        const uint8_t bit = static_cast<uint8_t>(1u << i);
+        if ((candidateTried & bit) != 0)
+        {
+          continue;
+        }
+        if (best == WIFI_AP_COUNT ||
+            WIFI_APS[i].priority > bestPriority)
+        {
+          best = i;
+          bestPriority = WIFI_APS[i].priority;
+        }
+      }
+      if (best == WIFI_AP_COUNT)
+      {
+        return false;
+      }
+      candidate = best;
+      candidateTried |= static_cast<uint8_t>(1u << candidate);
+      return true;
+    }
+
+    void startCandidateRound()
+    {
+      candidateTried = 0;
+      roundFailKind = FAIL_NO_AP;
+      // WIFI_AP_COUNT is at least one: an empty initializer does not compile,
+      // and the list is capped at eight in wifi_credentials.cpp.
+      pickCandidate();
+    }
+
     // Advance the schedule after a failed attempt. The wait is anchored at the
     // failure, not at the begin(): a scan can easily take longer than the next
     // wait, and measuring from begin() would then fire the retry immediately.
@@ -90,6 +137,36 @@ namespace WifiLink
                        static_cast<unsigned long>(wait));
     }
 
+    void beginAttempt();
+
+    // End one candidate attempt. A missing or rejecting candidate is not a
+    // reason to wait while another configured network may be usable, so the
+    // next candidate starts immediately. The backoff is charged only when the
+    // whole round has failed; its ceiling then reflects whether any candidate
+    // was actually present during the round.
+    void failAttempt(FailKind kind, const char *why)
+    {
+      attemptOpen = false;
+      if (kind == FAIL_OTHER)
+      {
+        roundFailKind = FAIL_OTHER;
+      }
+      reportUnavailable();
+
+      if (pickCandidate())
+      {
+        DeviceLog::write("[wifi] %s; next candidate priority=%u\n", why,
+                         static_cast<unsigned>(WIFI_APS[candidate].priority));
+        beginAttempt();
+        return;
+      }
+
+      const FailKind roundKind = roundFailKind;
+      candidateTried = 0;
+      roundFailKind = FAIL_NO_AP;
+      advance(roundKind, why);
+    }
+
     // Single entry point for starting an association, so the attempt window and
     // the "open" flag cannot drift apart. The driver rejects the call when it is
     // already connecting; nothing was started then, so the attempt stays closed
@@ -97,11 +174,19 @@ namespace WifiLink
     void beginAttempt()
     {
       lastAttemptMs = millis();
-      const bool started = WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      const WifiCredential &ap = WIFI_APS[candidate];
+      DeviceLog::write("[wifi] trying %s priority=%u\n", ap.ssid,
+                       static_cast<unsigned>(ap.priority));
+      const bool started = WiFi.begin(ap.ssid, ap.password);
       attemptOpen = started;
       if (!started)
       {
         DeviceLog::write("[wifi] begin() refused (driver still connecting)\n");
+        // A refusal is driver state, not a verdict on this candidate. Reset the
+        // round and wait instead of walking every credential against a driver
+        // that is still busy with the previous attempt.
+        candidateTried = 0;
+        roundFailKind = FAIL_NO_AP;
         advance(FAIL_OTHER, "begin refused");
       }
     }
@@ -168,10 +253,8 @@ namespace WifiLink
       // retry blind.
       if (age >= WIFI_SCAN_GRACE_MS && isTerminal(status))
       {
-        attemptOpen = false;
-        reportUnavailable();
-        advance(status == WL_NO_SSID_AVAIL ? FAIL_NO_AP : FAIL_OTHER,
-                statusName(status));
+        failAttempt(status == WL_NO_SSID_AVAIL ? FAIL_NO_AP : FAIL_OTHER,
+                    statusName(status));
         return;
       }
 
@@ -179,8 +262,7 @@ namespace WifiLink
       {
         // A retry is the recovery, not a fault: the LED stays out of it and the
         // next attempt is issued by the retry loop.
-        attemptOpen = false;
-        advance(FAIL_OTHER, "no link within the window");
+        failAttempt(FAIL_OTHER, "no link within the window");
       }
     }
 
@@ -244,6 +326,7 @@ namespace WifiLink
                        static_cast<unsigned>(attemptCount),
                        static_cast<unsigned long>(backoff.current()));
       // The schedule advances when this attempt fails, in advance().
+      startCandidateRound();
       beginAttempt();
     }
   }
@@ -269,6 +352,7 @@ namespace WifiLink
     WiFi.disconnect(true, true);
     // The first association owns its own window; update() starts the retry loop
     // only once the driver has reported an outcome for it.
+    startCandidateRound();
     beginAttempt();
   }
 

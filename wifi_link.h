@@ -3,8 +3,10 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
-// Wi-Fi ownership: one association attempt at a time, a doubling retry
-// schedule, and status transitions written to the log.
+// Wi-Fi ownership: one association attempt at a time, a priority-ordered
+// candidate list, a doubling retry schedule, and status transitions written to
+// the log. A candidate that is absent falls through to the next one in the same
+// round; the backoff starts only after every candidate has failed.
 //
 // The SDK auto-reconnect is deliberately off. It retries on its own schedule,
 // bypassing the backoff, and its attempts are invisible to the log — which is

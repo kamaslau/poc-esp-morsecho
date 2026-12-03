@@ -4,8 +4,12 @@
 // secrets.h is gitignored: a credential that works must not live in a
 // public repository.
 
-#define WIFI_SSID "YOUR_WIFI_SSID"
-#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+// Wi-Fi candidates, highest priority first in practice (the firmware sorts by
+// the numeric priority). An absent candidate falls through to the next one
+// without waiting for the reconnect backoff. At least one entry is required.
+#define WIFI_APS_INIT                                      \
+  {"YOUR_WIFI_SSID", "YOUR_WIFI_PASSWORD", 100},           \
+  {"FALLBACK_WIFI_SSID", "FALLBACK_WIFI_PASSWORD", 50}
 
 #define MQTT_HOST "your-broker.example.com"
 #define MQTT_PORT 8883
