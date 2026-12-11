@@ -2,6 +2,18 @@
 
 For anyone picking up this repository: README describes the current behaviour; this file records **why the code looks the way it does** and which failures have already been diagnosed, so the same ground is not covered twice. It records only settled decisions — open work and environment notes live in `.agents/memories/MEMORY.md`.
 
+## Where the knowledge lives
+
+A clone of this repository is the complete knowledge base. Nothing essential lives in an assistant's private memory, so no external notes are needed to understand, build or verify the project. The three documents have disjoint jobs:
+
+| Document | Owns | Does not duplicate |
+| --- | --- | --- |
+| `README.md` | Current behaviour, topics, signals, timing, usage, toolchain/version table, verification commands, design rationale | Historical decisions and measurements |
+| `AGENTS.md` (this file) | Settled design decisions, the journey that forced them, constraints, file map, build criteria, optimisation backlog, not-implemented list | Day-to-day operation and open work |
+| `.agents/memories/MEMORY.md` | Machine-local paths, open work, pitfalls, test-harness recovery | Behaviour, design history, toolchain versions, device table — all pointed back to the two documents above |
+
+When new knowledge arrives, put it in the file that owns that category; do not copy it into the others. Environment-specific facts from an assistant session belong in `.agents/memories/MEMORY.md`, never in a tool-private store. The WorkBuddy project memory was merged into these files on 2026-12-11 and its pointer file removed; this table replaces it.
+
 ## Scope
 
 An ESP32-S3 board announces itself over MQTT/TLS and acknowledges commands by blinking Morse code on its onboard WS2812. No display, no extra wiring. The POC answers one question: can a headless device be reached and acknowledged through the broker the site already runs, before anyone designs a panel or ships an app?
@@ -55,6 +67,8 @@ Items 1-15 keep one paragraph each: the decision and the failure that forced it.
 21. **Priority-ordered Wi-Fi candidates.** The ESP32 station interface holds one `ssid/password` pair at a time; it does not provide a remembered multi-network list, and the Arduino `WiFiMulti` helper sorts by signal strength rather than a numeric priority. The requested `TP-LINK_8065` entry therefore needed application-level policy. `secrets.h` now supplies `WIFI_APS_INIT`, a list of `{ssid, password, priority}` initializers, and `wifi_credentials.cpp` is its single definition site (a header definition would be copied into every translation unit). `wifi_link` walks the list by descending priority with an 8-bit tried mask, so declaration order matters only for equal priorities and no entry is retried twice in one round. A terminal candidate failure starts the next candidate immediately; the existing backoff is charged only after the whole round fails, using the 8 s ceiling when every candidate was absent and 60 s when any candidate was present but rejected the link. `begin()` refusals reset the round and wait because they reflect driver state, not a verdict on one credential. Verified on device with both configured APs absent: boot tried priority 100, fell through to priority 50 after one 3 s scan, exhausted the round at +14.63 s with `next in 4000 ms`, then settled into the 8 s ceiling. Build 1146195 B / 56320 B RAM. The target AP was not visible to the host scan, so a successful association to it remains to be verified when it is broadcasting.
 
 22. **Morse reply patterns reached the output engine.** A full code review found one P0 functional defect: `dirty.exchange(false)` ran at the top of every `update()` tick, including while a pattern was playing, but dequeue only happens when `phase == Idle` and the On→Idle transition never re-armed the flag. Every command enqueues blue R and its reply back-to-back from the same callback, so the reply stayed in the queue until an unrelated later event set `dirty`, then played out of order. The obvious one-line guard would not have fixed it: both jobs are already queued before the first tick, so that tick dequeues the first and still clears the flag with the second in the queue. `update()` now clears `dirty` only under `stateMutex` and only when `queueHead == queueTail`; the fast path is a relaxed atomic load. Doing the clear under the same mutex a producer uses to enqueue also removes the dual-core window between a queue check and a clear. A `[led] play <code>` line is emitted at dequeue, so a host can assert real playback instead of the enqueue-time `[led] queued ...` line that let 6/6 pass while replies were stranded. Two hardening items landed with the fix: an element-less Morse code is reported rather than silently finishing as an invisible frame, and `log.cpp` filename parsing requires a leading digit and at most six digits before `.txt` instead of letting `strtoul` turn junk into id 0. Verified: build 1146307 B / 56320 B RAM, project sources warning-free, and `regress.mjs` upgraded to open COM3 and assert 12 playback lines in command order — 6/6 published, 12/12 played, 0 queue-full, 0 fault lines. The five rows of the optimisation backlog were rechecked and left as deliberately rejected.
+
+23. **Documentation consolidated into a single source of truth.** The project's knowledge had accumulated in three in-repo files plus a WorkBuddy pointer file. The WorkBuddy file was already a 7-line redirect and the user-level memory was empty, so no knowledge was stranded outside the repository; what remained was duplication inside it. `AGENTS.md` journey items 16-22 and the `.agents/memories/MEMORY.md` work log described the same rounds almost line for line, and the memory file pinned a HEAD hash that went stale at the next commit. The work log, toolchain/device tables, invariant list and stale HEAD were removed from the memory file, leaving it with only machine-local paths, open work, pitfalls and test-harness recovery. A *Where the knowledge lives* table at the top of this file assigns each document one job and states that a clone is the complete knowledge base. No firmware changed.
 
 ## Constraints to read before changing code
 
@@ -114,7 +128,7 @@ Items 1-15 keep one paragraph each: the decision and the failure that forced it.
 - `log.h/.cpp` — serial + LittleFS dual write, FIFO rotation, persistent file handle with a 1 s sync, deferred ring, mutex
 - `secrets.example.h` — credential template; copy to `secrets.h` and fill in
 - `README.md` — user-facing documentation; `AGENTS.md` — this file; `LICENSE` — AGPL-3.0
-- `.agents/memories/MEMORY.md` — project memory: build/flash commands, device facts, invariants, open work, work log
+- `.agents/memories/MEMORY.md` — machine-local build/flash paths, open work, pitfalls, test-harness recovery; behaviour and design history are in the other two documents
 
 ## Build and verification
 
