@@ -50,7 +50,7 @@ The single onboard WS2812 carries traffic and fault state; the active buzzer mir
 | Business fault   | solid yellow                | silent       | MQTT subscribe/publish returns packet id 0                 |
 | Hardware fault   | solid red                   | silent       | LittleFS mount, PSRAM or LED mutex init fails              |
 
-Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`; the boot settle loop pumps the same `update()`, which is what plays the self-test before `loop()` exists. Each pattern finishes with a 1 s dark gap before the next one starts.
+Fault priority is hardware > business > network. A red `sos` is a blinking pattern, while a hardware fault is solid red and outranks it. Latching a fault drops queued patterns so a stale flash cannot replay after the fault clears. All patterns are non-blocking: MQTT callbacks enqueue from their own task and `loop()` drives playback with `millis()`; the boot settle loop pumps the same `update()`, which is what plays the self-test before `loop()` exists. Each pattern finishes with a 1 s dark gap before the next one starts. A job enqueued while a pattern is playing waits for that pattern's trailing gap and then plays; `update()` emits `[led] play <code>` at that moment, which is the line to assert on when checking that a reply was really rendered — `[led] queued ...` only proves it was accepted into the queue.
 
 The buzzer is driven from `show()`, the single exit point for every LED transition, so sound and light switch in the same call, including the silent 1 s gap. Latched faults mute it: the LED holds a solid colour while the buzzer stays quiet. The boot self-test beeps three short tones in step with its white blinks.
 
@@ -72,7 +72,7 @@ MQTT reconnection follows the same shape: 2 s after a drop, doubling to 60 s, re
 
 **Bounded queues.** The MQTT and Wi-Fi callbacks never touch LittleFS: they format lines into a 16-slot deferred queue that `loop()` drains. The Morse queue holds 7 patterns. Both queues are bounded, and overflow is reported once per drain as `[log] deferred queue full, dropped=N line(s)` and `[led] Morse queue full, dropped=N pattern(s)` rather than failing silently.
 
-**Idle work is zero.** `loop()` runs every 10 ms, so an unconditional lock per tick would be 300 mutex round trips a second for a device that is usually doing nothing. `DeviceLog::flush()` and `StatusLed::update()` check a lock-free flag first — an atomically counted deferred line, and a `dirty` bit that every producer sets. An idle device takes no lock at all: the ring lock is taken only when something is queued, and the LED lock only while a pattern plays or a fault changes. `takeDroppedJobs()` is lock-free by construction, since it swaps the counter to zero instead of reading a value another core is incrementing.
+**Idle work is zero.** `loop()` runs every 10 ms, so an unconditional lock per tick would be 300 mutex round trips a second for a device that is usually doing nothing. `DeviceLog::flush()` and `StatusLed::update()` check a lock-free flag first — an atomically counted deferred line, and a `dirty` bit that every producer sets. An idle device takes no lock at all: the ring lock is taken only when something is queued, and the LED lock only while a pattern plays or a fault changes. `update()` clears `dirty` while holding the LED mutex and only when the queue has been drained, so a job queued from the MQTT task during playback keeps the flag until the Idle tick after the current pattern. `takeDroppedJobs()` is lock-free by construction, since it swaps the counter to zero instead of reading a value another core is incrementing.
 
 **Best-effort serial.** The USB CDC transmit path blocks when a host has the port open and stops reading: the core can wait up to 20 × 100 ms per line before giving up. A stalled log line would then lengthen a Morse element or delay a retry, so the sketch sets the transmit timeout to 0 and lets the serial copy drop bytes. The file on LittleFS is the authoritative copy and is never dropped for this reason.
 
@@ -133,7 +133,10 @@ mosquitto_pub -h "$HOST" -p 8883 -u "$USER" -P "$PASS" \
   -q 1 -t system/command -m livez
 # device/state online          (retained, qos=1)
 # [mqtt] message system/command qos=1 retain=0 payload=livez
+# [led] queued blue R (received)
 # [led] queued command Morse: .-.
+# [led] play .-.                  (blue R actually played)
+# [led] play .-.                  (green R reply actually played)
 ```
 
 Reconnect behaviour has no command of its own — cut the Wi-Fi for 30 seconds and watch the log: `status=1 (no ssid)` while the AP is absent, then `[wifi] attempt failed: no ssid, next in 4000 ms`, `[wifi] reconnect attempt=1 wait=4000 ms`, `next in 8000 ms` and so on, staying at the 8 s ceiling. When the AP returns the next attempt associates within about ten seconds, followed by a new IP, a fresh SUBACK and a republished `online`. Without the republish, a device that saw one blip would stay silent until someone power-cycled it. A dropped link starts again at the base delay and retries immediately.

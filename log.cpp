@@ -56,13 +56,22 @@ namespace DeviceLog
       base = base ? base + 1 : name;
       if (strncmp(base, "log_", 4) == 0)
       {
+        const char *digits = base + 4;
         char *end = nullptr;
-        uint32_t id = strtoul(base + 4, &end, 10);
-        if (end && strcmp(end, ".txt") == 0)
+        // strtoul returns 0 with end == digits when there is no digit, and it
+        // also skips leading whitespace. Require a leading digit and at most
+        // the six digits fileName() writes, so a stray file cannot enter the
+        // rotation order as id 0.
+        if (digits[0] >= '0' && digits[0] <= '9')
         {
-          out[n].id = id;
-          out[n].size = entry.size();
-          ++n;
+          const uint32_t id = strtoul(digits, &end, 10);
+          if (end != digits && strcmp(end, ".txt") == 0 &&
+              static_cast<size_t>(end - digits) <= 6)
+          {
+            out[n].id = id;
+            out[n].size = entry.size();
+            ++n;
+          }
         }
       }
       entry = dir.openNextFile();

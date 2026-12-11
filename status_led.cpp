@@ -60,9 +60,10 @@ namespace StatusLed
   // needs to read a value that is being incremented.
   static std::atomic<uint32_t> droppedJobs{0};
 
-  // Set by every producer (enqueue, setFault) and cleared by update(). When it
-  // is clear and nothing is playing, update() has no work and skips the lock;
-  // it runs 100 times a second, almost always idle.
+  // Set by every producer (enqueue, setFault) and cleared by update() only
+  // when the queue has been drained. When it is clear and nothing is playing,
+  // update() has no work and skips the lock; it runs 100 times a second,
+  // almost always idle.
   static std::atomic<bool> dirty{true};
 
   static uint8_t activeFaults = FAULT_NONE;
@@ -127,6 +128,11 @@ namespace StatusLed
     }
     if (*cursor == '\0')
     {
+      // Defensive: a code with no dot or dash has no frame to show. The five
+      // built-in constants always contain elements, but a future caller could
+      // pass an all-space string; report the skip instead of silently letting
+      // the job vanish as an invisible frame.
+      DeviceLog::write("[led] Morse pattern has no elements; skipped\n");
       phase = Phase::Idle;
       return;
     }
@@ -294,8 +300,10 @@ namespace StatusLed
   {
     // Nothing was queued or latched since the last tick, and nothing is
     // playing: the LED and the buzzer already show the right state, so the
-    // mutex round trip would buy nothing.
-    if (!dirty.exchange(false) && phase == Phase::Idle)
+    // mutex round trip would buy nothing. The flag is cleared only after the
+    // queue is drained (below), never here: clearing it on every tick lost
+    // the wakeup for patterns enqueued while another pattern was playing.
+    if (!dirty.load(std::memory_order_relaxed) && phase == Phase::Idle)
     {
       return;
     }
@@ -320,6 +328,14 @@ namespace StatusLed
       {
         job = queue[queueHead];
         queueHead = (queueHead + 1) % QUEUE_SIZE;
+      }
+      // Clear the wake flag only when no job is left. Producers add entries
+      // under this same mutex and set dirty after releasing it, so an entry
+      // added after our take() re-arms the flag; a pattern enqueued during
+      // playback therefore survives to the Idle tick that follows it.
+      if (queueHead == queueTail)
+      {
+        dirty.store(false, std::memory_order_relaxed);
       }
       xSemaphoreGive(stateMutex);
     }
@@ -360,6 +376,10 @@ namespace StatusLed
         show(CRGB::Black);
         return;
       }
+      // Emit at the playback stage, not at enqueue time: a "queued" line says
+      // nothing about whether the pattern ever reached the output engine.
+      // This is the line a host test asserts on.
+      DeviceLog::write("[led] play %s\n", job.code);
       jobColour = job.colour;
       cursor = job.code;
       startNextElement(millis());
